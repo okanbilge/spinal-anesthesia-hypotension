@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------
+# Patient data is PRIVATE and must never be committed.
+# ---------------------------------------------------------------
+data/*
+!data/README.md
+*.xlsx
+*.xls
+*.csv
+*.parquet
+*.sav
+*.dta
+
+# Experiment outputs (contain per-patient predictions)
+experiments/
+fold_splits/
+predictions/
+fold_results/
+fold_models/
+*.npy
+*.pkl
+summary_metrics_*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# Optuna / logs
+*.db
+*.log
+slurm-*.out
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
