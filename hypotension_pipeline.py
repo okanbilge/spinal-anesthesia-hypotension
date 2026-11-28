@@ -22,7 +22,7 @@ from functools import partial
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import (
@@ -104,9 +104,10 @@ class HypotensionClassifier:
 
     - One stratified 10-fold split, saved as .npy and reused by every
       model, feature mode and predictor set.
-    - Within each training fold, a stratified inner split is used for the
-      Optuna search and for early stopping. The validation fold is used only
-      to evaluate the refitted model.
+    - Within each training fold, stratified inner 5-fold cross-validation
+      is used for the Optuna search (and early stopping). The best
+      configuration is refitted on the whole training fold; the validation
+      fold is used only to evaluate it.
     - Per-fold AUROC, AUPRC and Brier score; out-of-fold probabilities are
       saved for further analysis (e.g. reliability curves).
 
@@ -162,13 +163,8 @@ class HypotensionClassifier:
         "ExtraTrees": 150,
     }
 
-    # Share of each training fold held out (stratified) as the inner
-    # validation set for hyperparameter search and early stopping.
-    INNER_VAL_FRACTION = 0.2
-
-    # Models whose final refit early-stops on the inner validation set. All
-    # other models are refitted on the whole training fold.
-    EARLY_STOPPING_MODELS = ("XGBoost", "CatBoost", "NeuralNetwork")
+    # Stratified inner folds within each training fold for the Optuna search.
+    N_INNER_FOLDS = 5
 
     def __init__(self, base_path=None):
         self.base_path = base_path or DEFAULT_OUTPUT_PATH
@@ -397,6 +393,17 @@ class HypotensionClassifier:
         patience=20,
         device=None,
     ):
+        """
+        Train with AdamW and a pos_weight-ed BCE loss.
+
+        With a validation set: ReduceLROnPlateau and early stopping on
+        validation AUROC; the model is restored to its best epoch.
+        Without one (X_val is None): exactly max_epochs epochs at a constant
+        learning rate.
+
+        Returns (best validation AUROC or NaN, model, number of epochs the
+        returned model was trained for).
+        """
         if device is None:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -404,17 +411,18 @@ class HypotensionClassifier:
 
         X_train_t = torch.tensor(X_train, dtype=torch.float32)
         y_train_t = torch.tensor(y_train, dtype=torch.float32)
-        X_val_t = torch.tensor(X_val, dtype=torch.float32)
-        y_val_t = torch.tensor(y_val, dtype=torch.float32)
-
         train_ds = TensorDataset(X_train_t, y_train_t)
-        val_ds = TensorDataset(X_val_t, y_val_t)
 
         # BatchNorm cannot be trained on a single sample, so drop a trailing
         # training batch of size one.
         drop_last = len(train_ds) % batch_size == 1
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=drop_last)
-        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
+
+        has_val = X_val is not None
+        if has_val:
+            X_val_t = torch.tensor(X_val, dtype=torch.float32)
+            y_val_t = torch.tensor(y_val, dtype=torch.float32)
+            val_loader = DataLoader(TensorDataset(X_val_t, y_val_t), batch_size=batch_size, shuffle=False)
 
         # Weighted loss for imbalance
         n_pos = float((y_train == 1).sum())
@@ -423,18 +431,21 @@ class HypotensionClassifier:
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
         optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-            optimizer,
-            mode="max",
-            factor=0.5,
-            patience=5,
-        )
+        if has_val:
+            scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode="max",
+                factor=0.5,
+                patience=5,
+            )
 
         best_val_auc = 0.5
         best_state = None
+        best_epoch = 0
         epochs_no_improve = 0
+        epochs_run = 0
 
-        for _ in range(max_epochs):
+        for epoch in range(max_epochs):
             model.train()
             for xb, yb in train_loader:
                 xb, yb = xb.to(device), yb.to(device)
@@ -444,6 +455,10 @@ class HypotensionClassifier:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
+            epochs_run = epoch + 1
+
+            if not has_val:
+                continue
 
             # Validation
             model.eval()
@@ -473,6 +488,7 @@ class HypotensionClassifier:
             if val_auc > best_val_auc + 1e-5:
                 best_val_auc = val_auc
                 best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                best_epoch = epochs_run
                 epochs_no_improve = 0
             else:
                 epochs_no_improve += 1
@@ -480,12 +496,26 @@ class HypotensionClassifier:
             if epochs_no_improve >= patience:
                 break
 
+        if not has_val:
+            return float("nan"), model, epochs_run
+
         if best_state is not None:
             model.load_state_dict(best_state)
+            return best_val_auc, model, best_epoch
 
-        return best_val_auc, model
+        # Validation AUROC never rose above 0.5: the final model is returned.
+        return best_val_auc, model, epochs_run
 
     # ==================== OPTUNA OBJECTIVES ====================
+    # Each objective fits on one (inner training, inner validation) pair and
+    # returns the validation AUROC; train_single_model averages it over the
+    # inner folds. Early-stopping models also record, per inner fold, the
+    # number of boosting rounds / epochs at which they stopped.
+    @staticmethod
+    def _record_stopping_point(trial, n_used):
+        stops = trial.user_attrs.get("stopping_points", [])
+        trial.set_user_attr("stopping_points", stops + [int(n_used)])
+
     def objective_lr(self, trial, X_train, y_train, X_val, y_val, feature_mode, feat_dim, use_scaler, scaler_type):
         C = trial.suggest_float("C", 1e-5, 1e3, log=True)
         penalty = trial.suggest_categorical("penalty", ["l1", "l2", "elasticnet"])
@@ -599,6 +629,7 @@ class HypotensionClassifier:
             early_stopping_rounds=50,
             verbose=False,
         )
+        self._record_stopping_point(trial, model.best_iteration + 1)
         y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
 
         if len(np.unique(y_val)) < 2:
@@ -696,7 +727,7 @@ class HypotensionClassifier:
         lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
         batch_size = trial.suggest_int("batch_size", 16, 256, step=16)
 
-        best_auc, _ = self._train_torch_model(
+        best_auc, _, n_epochs = self._train_torch_model(
             model,
             X_train_proc,
             y_train,
@@ -707,6 +738,7 @@ class HypotensionClassifier:
             max_epochs=200,
             patience=20,
         )
+        self._record_stopping_point(trial, n_epochs)
 
         return best_auc
 
@@ -788,6 +820,7 @@ class HypotensionClassifier:
             eval_set=(X_val_proc, y_val),
             verbose=False,
         )
+        self._record_stopping_point(trial, model.get_best_iteration() + 1)
         y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
 
         if len(np.unique(y_val)) < 2:
@@ -875,26 +908,26 @@ class HypotensionClassifier:
         Tune, refit and evaluate one model on one cross-validation fold.
 
         X_train / y_train is the training fold and X_val / y_val the
-        validation fold. The Optuna search and all early stopping use only a
-        stratified inner split of the training fold, so the validation fold
-        is used for nothing but the final evaluation.
+        validation fold. Each Optuna trial is scored by the mean AUROC over
+        stratified inner folds of the training fold; preprocessing and early
+        stopping happen inside each inner fold. The best configuration is then
+        refitted on the whole training fold, and the validation fold is used
+        for nothing but the final evaluation.
         """
         print(f"  Training {model_name} | feature_mode={feature_mode}, feat_dim={feat_dim}")
 
         if model_name not in self.N_TRIALS:
             raise ValueError(f"Unknown model: {model_name}")
 
-        # Inner split of the training fold. It depends only on y_train and
-        # the seed, so it is identical for every model, feature mode and
+        # Inner folds of the training fold. They depend only on y_train and
+        # the seed, so they are identical for every model, feature mode and
         # predictor set.
-        inner_train_idx, inner_val_idx = train_test_split(
-            np.arange(len(y_train)),
-            test_size=self.INNER_VAL_FRACTION,
-            stratify=y_train,
+        inner_cv = StratifiedKFold(
+            n_splits=self.N_INNER_FOLDS,
+            shuffle=True,
             random_state=self.random_state,
         )
-        X_inner_train, y_inner_train = X_train[inner_train_idx], y_train[inner_train_idx]
-        X_inner_val, y_inner_val = X_train[inner_val_idx], y_train[inner_val_idx]
+        inner_folds = list(inner_cv.split(np.zeros((len(y_train), 1)), y_train))
 
         study = optuna.create_study(
             direction="maximize",
@@ -912,45 +945,53 @@ class HypotensionClassifier:
             "CatBoost": self.objective_catboost,
             "ExtraTrees": self.objective_extratrees,
         }
+        objective = objective_map[model_name]
+
+        def cv_objective(trial):
+            # Within one trial, every inner fold receives the same
+            # hyperparameters (Optuna returns the already-suggested values).
+            aurocs = [
+                objective(
+                    trial,
+                    X_train[tr],
+                    y_train[tr],
+                    X_train[va],
+                    y_train[va],
+                    feature_mode,
+                    feat_dim,
+                    use_scaler,
+                    scaler_type,
+                )
+                for tr, va in inner_folds
+            ]
+            return float(np.mean(aurocs))
 
         study.optimize(
-            lambda trial: objective_map[model_name](
-                trial,
-                X_inner_train,
-                y_inner_train,
-                X_inner_val,
-                y_inner_val,
-                feature_mode,
-                feat_dim,
-                use_scaler,
-                scaler_type,
-            ),
+            cv_objective,
             n_trials=self.N_TRIALS[model_name],
             show_progress_bar=False,
         )
 
         best_params = study.best_params
 
-        # Refit with the best configuration. Early-stopping models are fitted
-        # on the inner training set and stop on the inner validation set,
-        # exactly as during the search; all other models are refitted on the
-        # whole training fold. Preprocessing is fitted on the same data as
-        # the model.
-        if model_name in self.EARLY_STOPPING_MODELS:
-            X_fit, y_fit = X_inner_train, y_inner_train
-        else:
-            X_fit, y_fit = X_train, y_train
+        # Early-stopping models (XGBoost, CatBoost, neural network): the refit
+        # uses the mean stopping point of the best trial over the inner folds
+        # as its number of boosting rounds / epochs.
+        stopping_points = study.best_trial.user_attrs.get("stopping_points")
+        refit_iterations = max(1, int(round(np.mean(stopping_points)))) if stopping_points else None
 
-        X_fit_proc, X_es_proc, imputer, scaler, pca, selector = self.preprocess_data(
-            X_fit,
-            y_fit,
-            X_inner_val,
+        # Refit preprocessing and model on the whole training fold; the fitted
+        # preprocessing is then applied to the validation fold.
+        X_fit_proc, X_val_proc, imputer, scaler, pca, selector = self.preprocess_data(
+            X_train,
+            y_train,
+            X_val,
             feature_mode=feature_mode,
             feat_dim=feat_dim,
             use_scaler=use_scaler,
             scaler_type=scaler_type,
         )
-        X_val_proc = self.apply_preprocessing(X_val, imputer, scaler, pca, selector)
+        y_fit = y_train
 
         # Train final model with best params
         if model_name == "LogisticRegression":
@@ -986,19 +1027,14 @@ class HypotensionClassifier:
             params["use_label_encoder"] = False
             params["eval_metric"] = "logloss"
             params["tree_method"] = "hist"
+            params["n_estimators"] = refit_iterations
 
             n_pos = float((y_fit == 1).sum())
             n_neg = float((y_fit == 0).sum())
             params["scale_pos_weight"] = n_neg / n_pos if n_pos > 0 else 1.0
 
             model = XGBClassifier(**params)
-            model.fit(
-                X_fit_proc,
-                y_fit,
-                eval_set=[(X_es_proc, y_inner_val)],
-                early_stopping_rounds=50,
-                verbose=False,
-            )
+            model.fit(X_fit_proc, y_fit, verbose=False)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
 
         elif model_name == "GradientBoosting":
@@ -1034,16 +1070,16 @@ class HypotensionClassifier:
                 dropout=best_params["dropout"],
             )
 
-            _, model = self._train_torch_model(
+            # No validation data: fixed number of epochs, constant learning rate.
+            _, model, _ = self._train_torch_model(
                 model,
                 X_fit_proc,
                 y_fit,
-                X_es_proc,
-                y_inner_val,
+                None,
+                None,
                 lr=best_params["lr"],
                 batch_size=best_params["batch_size"],
-                max_epochs=200,
-                patience=20,
+                max_epochs=refit_iterations,
             )
 
             model.eval()
@@ -1072,20 +1108,15 @@ class HypotensionClassifier:
             params = dict(best_params)
             params["random_state"] = self.random_state
             params["verbose"] = False
-            params["early_stopping_rounds"] = 50
             params["allow_writing_files"] = False
+            params["iterations"] = refit_iterations
 
             n_pos = float((y_fit == 1).sum())
             n_neg = float((y_fit == 0).sum())
             params["scale_pos_weight"] = n_neg / n_pos if n_pos > 0 else 1.0
 
             model = CatBoostClassifier(**params)
-            model.fit(
-                X_fit_proc,
-                y_fit,
-                eval_set=(X_es_proc, y_inner_val),
-                verbose=False,
-            )
+            model.fit(X_fit_proc, y_fit, verbose=False)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
 
         elif model_name == "ExtraTrees":
@@ -1112,6 +1143,7 @@ class HypotensionClassifier:
             "selector": selector,
             "best_params": best_params,
             "best_inner_auroc": float(study.best_value),
+            "refit_iterations": refit_iterations,
             "metrics": metrics,
             "feature_mode": feature_mode,
             "feat_dim": feat_dim,
@@ -1223,6 +1255,7 @@ class HypotensionClassifier:
                 "dim_label": dim_label,
                 "fold": fold_to_run,
                 "best_inner_auroc": result["best_inner_auroc"],
+                "refit_iterations": result["refit_iterations"],
                 "best_params": result["best_params"],
             }
 
