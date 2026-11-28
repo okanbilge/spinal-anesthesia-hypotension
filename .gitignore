@@ -29,9 +29,11 @@ venv/
 env/
 .ipynb_checkpoints/
 
-# Optuna / logs
+# Optuna / CatBoost / logs
 *.db
 *.log
+*.tmp
+catboost_info/
 slurm-*.out
 
 # OS / editor

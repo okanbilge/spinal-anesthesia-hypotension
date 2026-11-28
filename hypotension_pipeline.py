@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Machine learning pipeline for the prediction of intraoperative/post-induction
-hypotension.
+Machine learning pipeline for the pre-induction prediction of post-spinal
+hypotension in cesarean delivery.
 
-The pipeline evaluates nine classifiers under four feature-reduction schemes
-with a fixed, reusable 10-fold stratified cross-validation split, and reports
-per-fold metrics, aggregated summaries and voting-ensemble results for two
-predictor sets (with and without syndecan-1).
+Nine classifiers are evaluated under four feature-reduction schemes on a fixed,
+reusable stratified 10-fold cross-validation split, for two predictor sets
+(with and without serum syndecan-1). Hyperparameters are optimised with Optuna
+inside each training fold; the corresponding validation fold is used only to
+evaluate the final model (AUROC, AUPRC and Brier score).
 
 See README.md for usage.
 """
@@ -17,11 +18,11 @@ import json
 import pickle
 import warnings
 from datetime import datetime
-import re
+from functools import partial
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler, RobustScaler, MinMaxScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import (
@@ -34,12 +35,8 @@ from sklearn.decomposition import PCA
 from sklearn.feature_selection import SelectKBest, f_classif, mutual_info_classif
 from sklearn.metrics import (
     roc_auc_score,
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    confusion_matrix,
-    roc_curve,
+    average_precision_score,
+    brier_score_loss,
 )
 from sklearn.impute import SimpleImputer
 from xgboost import XGBClassifier
@@ -71,12 +68,16 @@ DEFAULT_OUTPUT_PATH = os.environ.get(
 # The second entry keeps the original (Turkish) data files readable as-is.
 TARGET_COLUMN_CANDIDATES = ("hypotension", "hipotansiyon")
 
-# Optional predictor that is ablated in the "without_syndecan_1" arm.
+# Biomarker that is kept in the "with_syndecan_1" arm and dropped in the
+# "without_syndecan_1" arm. The column must be present in the data.
 SYNDECAN_COLUMN = "syndecan_1"
+
+# Per-fold metrics reported in the study.
+METRIC_KEYS = ("auroc", "auprc", "brier")
 
 
 class TorchMLP(nn.Module):
-    """Enhanced MLP with residual connections for binary classification."""
+    """Feed-forward MLP (Linear -> BatchNorm -> ReLU -> Dropout blocks) for binary classification."""
 
     def __init__(self, input_dim, hidden_sizes, dropout):
         super().__init__()
@@ -99,11 +100,15 @@ class TorchMLP(nn.Module):
 
 class HypotensionClassifier:
     """
-    Enhanced Hypotension prediction pipeline with:
-    - Consistent fold splits saved as .npy
-    - Ensemble models (Voting ensembles)
-    - Additional strong models (LightGBM, CatBoost, ExtraTrees)
-    - Enhanced hyperparameter search
+    Post-spinal hypotension prediction pipeline.
+
+    - One stratified 10-fold split, saved as .npy and reused by every
+      model, feature mode and predictor set.
+    - Within each training fold, a stratified inner split is used for the
+      Optuna search and for early stopping. The validation fold is used only
+      to evaluate the refitted model.
+    - Per-fold AUROC, AUPRC and Brier score; out-of-fold probabilities are
+      saved for further analysis (e.g. reliability curves).
 
     Models:
         0: LogisticRegression
@@ -144,6 +149,27 @@ class HypotensionClassifier:
 
     FEATURE_DIMS = [5, 10, 20, 50]
 
+    # Optuna trials per algorithm (80-200, by search-space size and cost).
+    N_TRIALS = {
+        "LogisticRegression": 100,
+        "RandomForest": 150,
+        "XGBoost": 200,
+        "GradientBoosting": 150,
+        "SVM": 80,
+        "NeuralNetwork": 100,
+        "LightGBM": 200,
+        "CatBoost": 150,
+        "ExtraTrees": 150,
+    }
+
+    # Share of each training fold held out (stratified) as the inner
+    # validation set for hyperparameter search and early stopping.
+    INNER_VAL_FRACTION = 0.2
+
+    # Models whose final refit early-stops on the inner validation set. All
+    # other models are refitted on the whole training fold.
+    EARLY_STOPPING_MODELS = ("XGBoost", "CatBoost", "NeuralNetwork")
+
     def __init__(self, base_path=None):
         self.base_path = base_path or DEFAULT_OUTPUT_PATH
         base_path = self.base_path
@@ -156,8 +182,6 @@ class HypotensionClassifier:
         os.makedirs(self.fold_splits_path, exist_ok=True)
 
         for path in [self.with_syndecan_path, self.without_syndecan_path]:
-            os.makedirs(os.path.join(path, "models"), exist_ok=True)
-            os.makedirs(os.path.join(path, "results"), exist_ok=True)
             os.makedirs(os.path.join(path, "fold_results"), exist_ok=True)
             os.makedirs(os.path.join(path, "fold_models"), exist_ok=True)
             os.makedirs(os.path.join(path, "predictions"), exist_ok=True)
@@ -208,12 +232,17 @@ class HypotensionClassifier:
                 "y_val": y.iloc[val_idx].values,
             }
 
-        np.save(splits_file, fold_data)
+        # Write to a private temporary file and rename it into place, so that
+        # parallel jobs never read a partially written split file.
+        tmp_file = f"{splits_file}.{os.getpid()}.tmp"
+        with open(tmp_file, "wb") as f:
+            np.save(f, fold_data)
+        os.replace(tmp_file, splits_file)
         print(f"Saved {self.n_folds} fold splits")
         return fold_data
 
     def save_predictions(self, predictions, y_true, model_name, fold, include_syndecan, feature_mode, feat_dim):
-        """Save predictions as .npy for ensemble analysis."""
+        """Save out-of-fold probabilities as .npy (e.g. for reliability curves)."""
         save_path = self.with_syndecan_path if include_syndecan else self.without_syndecan_path
 
         mode_label = self.FEATURE_MODES[feature_mode]
@@ -228,7 +257,6 @@ class HypotensionClassifier:
         pred_data = {
             "y_true": y_true,
             "y_pred_proba": predictions["proba"],
-            "y_pred": predictions["class"],
             "model_name": model_name,
             "fold": fold,
             "feature_mode": feature_mode,
@@ -241,7 +269,7 @@ class HypotensionClassifier:
 
     def read_data(self, file_path):
         df = pd.read_excel(file_path, engine="openpyxl")
-        df.columns = df.columns.str.strip()
+        df.columns = [str(c).strip() for c in df.columns]
 
         target = None
         for candidate in TARGET_COLUMN_CANDIDATES:
@@ -256,7 +284,10 @@ class HypotensionClassifier:
             )
 
         df = df.dropna(subset=[target])
-        y = df[target]
+        y = pd.to_numeric(df[target], errors="coerce")
+        if y.isna().any() or not set(y.unique()) <= {0, 1}:
+            raise ValueError(f"Target column '{target}' must be coded 0 (no hypotension) / 1 (hypotension).")
+        y = y.astype(int)
         X = df.drop([target], axis=1)
         X = X.apply(pd.to_numeric, errors="coerce")
 
@@ -282,10 +313,12 @@ class HypotensionClassifier:
         use_scaler=False,
         scaler_type="standard",
     ):
-        """Preprocessing with enhanced feature selection options."""
+        """
+        Fit median imputation, feature reduction and scaling on X_train only,
+        and apply the fitted transformers to X_train and X_val.
+        """
         imputer = self.get_imputer()
         X_train_imp = imputer.fit_transform(X_train)
-        X_val_imp = imputer.transform(X_val)
 
         pca = None
         selector = None
@@ -296,7 +329,6 @@ class HypotensionClassifier:
             n_components = min(feat_dim, X_train_imp.shape[1])
             pca = PCA(n_components=n_components, random_state=self.random_state)
             X_train_feat = pca.fit_transform(X_train_imp)
-            X_val_feat = pca.transform(X_val_imp)
 
         elif feature_mode == 2:  # SelectKBest f_classif
             if feat_dim is None:
@@ -304,30 +336,41 @@ class HypotensionClassifier:
             k = min(feat_dim, X_train_imp.shape[1])
             selector = SelectKBest(score_func=f_classif, k=k)
             X_train_feat = selector.fit_transform(X_train_imp, y_train)
-            X_val_feat = selector.transform(X_val_imp)
 
         elif feature_mode == 3:  # SelectKBest mutual_info
             if feat_dim is None:
                 raise ValueError("feat_dim must be set for FS.")
             k = min(feat_dim, X_train_imp.shape[1])
-            selector = SelectKBest(score_func=mutual_info_classif, k=k)
+            # mutual_info_classif is stochastic; fix its seed for reproducibility.
+            score_func = partial(mutual_info_classif, random_state=self.random_state)
+            selector = SelectKBest(score_func=score_func, k=k)
             X_train_feat = selector.fit_transform(X_train_imp, y_train)
-            X_val_feat = selector.transform(X_val_imp)
 
         else:  # No feature reduction
             X_train_feat = X_train_imp
-            X_val_feat = X_val_imp
 
         scaler = None
         if use_scaler:
             scaler = self.get_scalers()[scaler_type]
             X_train_proc = scaler.fit_transform(X_train_feat)
-            X_val_proc = scaler.transform(X_val_feat)
         else:
             X_train_proc = X_train_feat
-            X_val_proc = X_val_feat
+
+        X_val_proc = self.apply_preprocessing(X_val, imputer, scaler, pca, selector)
 
         return X_train_proc, X_val_proc, imputer, scaler, pca, selector
+
+    @staticmethod
+    def apply_preprocessing(X, imputer, scaler, pca, selector):
+        """Apply already-fitted preprocessing transformers to new data."""
+        X_proc = imputer.transform(X)
+        if pca is not None:
+            X_proc = pca.transform(X_proc)
+        if selector is not None:
+            X_proc = selector.transform(X_proc)
+        if scaler is not None:
+            X_proc = scaler.transform(X_proc)
+        return X_proc
 
     # ==================== NEURAL NETWORK ====================
     def _build_torch_model_from_trial(self, input_dim, trial):
@@ -367,7 +410,10 @@ class HypotensionClassifier:
         train_ds = TensorDataset(X_train_t, y_train_t)
         val_ds = TensorDataset(X_val_t, y_val_t)
 
-        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
+        # BatchNorm cannot be trained on a single sample, so drop a trailing
+        # training batch of size one.
+        drop_last = len(train_ds) % batch_size == 1
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=drop_last)
         val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
 
         # Weighted loss for imbalance
@@ -382,7 +428,6 @@ class HypotensionClassifier:
             mode="max",
             factor=0.5,
             patience=5,
-            verbose=False,
         )
 
         best_val_auc = 0.5
@@ -644,6 +689,8 @@ class HypotensionClassifier:
         )
 
         input_dim = X_train_proc.shape[1]
+        # Seed weight initialisation and mini-batch shuffling.
+        torch.manual_seed(self.random_state)
         model, _, _ = self._build_torch_model_from_trial(input_dim, trial)
 
         lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
@@ -684,6 +731,8 @@ class HypotensionClassifier:
             "learning_rate": trial.suggest_float("learning_rate", 1e-5, 0.5, log=True),
             "num_leaves": trial.suggest_int("num_leaves", 20, 300),
             "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+            # LightGBM ignores subsample unless bagging is enabled.
+            "subsample_freq": 1,
             "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
             "reg_alpha": trial.suggest_float("reg_alpha", 1e-5, 100, log=True),
             "reg_lambda": trial.suggest_float("reg_lambda", 1e-5, 100, log=True),
@@ -729,6 +778,7 @@ class HypotensionClassifier:
             "random_state": self.random_state,
             "verbose": False,
             "early_stopping_rounds": 50,
+            "allow_writing_files": False,
         }
 
         model = CatBoostClassifier(**params)
@@ -791,35 +841,22 @@ class HypotensionClassifier:
         return roc_auc_score(y_val, y_pred_proba)
 
     # ==================== METRICS ====================
-    def calculate_metrics(self, y_true, y_pred, y_pred_proba):
-        metrics = {}
-        unique_classes = np.unique(y_true)
+    def calculate_metrics(self, y_true, y_pred_proba):
+        """
+        Discrimination (AUROC, AUPRC) and overall accuracy (Brier score) on
+        one validation fold. AUPRC is computed as average precision.
+        """
+        y_true = np.asarray(y_true).astype(int)
+        y_pred_proba = np.asarray(y_pred_proba, dtype=float)
+        both_classes = len(np.unique(y_true)) == 2
 
-        if len(unique_classes) == 2:
-            try:
-                metrics["auc"] = roc_auc_score(y_true, y_pred_proba)
-            except ValueError:
-                metrics["auc"] = float("nan")
-        else:
-            metrics["auc"] = float("nan")
-
-        metrics["accuracy"] = accuracy_score(y_true, y_pred)
-        metrics["precision"] = precision_score(y_true, y_pred, zero_division=0)
-        metrics["recall"] = recall_score(y_true, y_pred, zero_division=0)
-        metrics["f1"] = f1_score(y_true, y_pred, zero_division=0)
-
-        try:
-            cm = confusion_matrix(y_true, y_pred)
-            metrics["confusion_matrix"] = cm.tolist()
-        except Exception:
-            metrics["confusion_matrix"] = None
-
-        fpr, tpr, thresholds = roc_curve(y_true, y_pred_proba, drop_intermediate=False)
-        metrics["fpr"] = fpr.tolist()
-        metrics["tpr"] = tpr.tolist()
-        metrics["thresholds"] = thresholds.tolist()
-
-        return metrics
+        return {
+            "auroc": float(roc_auc_score(y_true, y_pred_proba)) if both_classes else float("nan"),
+            "auprc": float(average_precision_score(y_true, y_pred_proba)) if both_classes else float("nan"),
+            "brier": float(brier_score_loss(y_true, y_pred_proba)),
+            "n": int(len(y_true)),
+            "n_events": int(y_true.sum()),
+        }
 
     # ==================== SINGLE MODEL TRAINING ====================
     def train_single_model(
@@ -834,22 +871,30 @@ class HypotensionClassifier:
         feature_mode=0,
         feat_dim=None,
     ):
+        """
+        Tune, refit and evaluate one model on one cross-validation fold.
+
+        X_train / y_train is the training fold and X_val / y_val the
+        validation fold. The Optuna search and all early stopping use only a
+        stratified inner split of the training fold, so the validation fold
+        is used for nothing but the final evaluation.
+        """
         print(f"  Training {model_name} | feature_mode={feature_mode}, feat_dim={feat_dim}")
 
-        # Determine number of trials based on model complexity
-        n_trials_map = {
-            "LogisticRegression": 100,
-            "RandomForest": 150,
-            "XGBoost": 200,
-            "GradientBoosting": 150,
-            "SVM": 80,
-            "NeuralNetwork": 100,
-            "LightGBM": 200,
-            "CatBoost": 150,
-            "ExtraTrees": 150,
-        }
+        if model_name not in self.N_TRIALS:
+            raise ValueError(f"Unknown model: {model_name}")
 
-        n_trials = n_trials_map.get(model_name, 100)
+        # Inner split of the training fold. It depends only on y_train and
+        # the seed, so it is identical for every model, feature mode and
+        # predictor set.
+        inner_train_idx, inner_val_idx = train_test_split(
+            np.arange(len(y_train)),
+            test_size=self.INNER_VAL_FRACTION,
+            stratify=y_train,
+            random_state=self.random_state,
+        )
+        X_inner_train, y_inner_train = X_train[inner_train_idx], y_train[inner_train_idx]
+        X_inner_val, y_inner_val = X_train[inner_val_idx], y_train[inner_val_idx]
 
         study = optuna.create_study(
             direction="maximize",
@@ -868,37 +913,44 @@ class HypotensionClassifier:
             "ExtraTrees": self.objective_extratrees,
         }
 
-        if model_name not in objective_map:
-            raise ValueError(f"Unknown model: {model_name}")
-
         study.optimize(
             lambda trial: objective_map[model_name](
                 trial,
-                X_train,
-                y_train,
-                X_val,
-                y_val,
+                X_inner_train,
+                y_inner_train,
+                X_inner_val,
+                y_inner_val,
                 feature_mode,
                 feat_dim,
                 use_scaler,
                 scaler_type,
             ),
-            n_trials=n_trials,
+            n_trials=self.N_TRIALS[model_name],
             show_progress_bar=False,
         )
 
         best_params = study.best_params
 
-        # Final preprocessing
-        X_train_proc, X_val_proc, imputer, scaler, pca, selector = self.preprocess_data(
-            X_train,
-            y_train,
-            X_val,
+        # Refit with the best configuration. Early-stopping models are fitted
+        # on the inner training set and stop on the inner validation set,
+        # exactly as during the search; all other models are refitted on the
+        # whole training fold. Preprocessing is fitted on the same data as
+        # the model.
+        if model_name in self.EARLY_STOPPING_MODELS:
+            X_fit, y_fit = X_inner_train, y_inner_train
+        else:
+            X_fit, y_fit = X_train, y_train
+
+        X_fit_proc, X_es_proc, imputer, scaler, pca, selector = self.preprocess_data(
+            X_fit,
+            y_fit,
+            X_inner_val,
             feature_mode=feature_mode,
             feat_dim=feat_dim,
             use_scaler=use_scaler,
             scaler_type=scaler_type,
         )
+        X_val_proc = self.apply_preprocessing(X_val, imputer, scaler, pca, selector)
 
         # Train final model with best params
         if model_name == "LogisticRegression":
@@ -912,12 +964,11 @@ class HypotensionClassifier:
                 "tol": 1e-5,
             }
             if best_params["penalty"] == "elasticnet":
-                params["l1_ratio"] = best_params.get("l1_ratio", 0.5)
+                params["l1_ratio"] = best_params["l1_ratio"]
 
             model = LogisticRegression(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "RandomForest":
             params = dict(best_params)
@@ -926,39 +977,39 @@ class HypotensionClassifier:
             params["n_jobs"] = -1
 
             model = RandomForestClassifier(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "XGBoost":
             params = dict(best_params)
             params["random_state"] = self.random_state
             params["use_label_encoder"] = False
             params["eval_metric"] = "logloss"
+            params["tree_method"] = "hist"
 
-            n_pos = float((y_train == 1).sum())
-            n_neg = float((y_train == 0).sum())
+            n_pos = float((y_fit == 1).sum())
+            n_neg = float((y_fit == 0).sum())
             params["scale_pos_weight"] = n_neg / n_pos if n_pos > 0 else 1.0
 
             model = XGBClassifier(**params)
             model.fit(
-                X_train_proc,
-                y_train,
-                eval_set=[(X_val_proc, y_val)],
+                X_fit_proc,
+                y_fit,
+                eval_set=[(X_es_proc, y_inner_val)],
                 early_stopping_rounds=50,
                 verbose=False,
             )
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "GradientBoosting":
             params = dict(best_params)
+            params["validation_fraction"] = 0.1
+            params["n_iter_no_change"] = 50
             params["random_state"] = self.random_state
 
             model = GradientBoostingClassifier(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "SVM":
             params = dict(best_params)
@@ -968,77 +1019,74 @@ class HypotensionClassifier:
             params["max_iter"] = 5000
 
             model = SVC(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "NeuralNetwork":
-            input_dim = X_train_proc.shape[1]
+            input_dim = X_fit_proc.shape[1]
+            n_layers = best_params["n_layers"]
+            hidden_sizes = [best_params[f"hidden_size_l{i}"] for i in range(n_layers)]
 
-            hidden_sizes = []
-            n_layers = best_params.get("n_layers", 3)
-            for i in range(n_layers):
-                h = best_params.get(f"hidden_size_l{i}", 64)
-                hidden_sizes.append(h)
-
-            dropout = best_params.get("dropout", 0.3)
-            lr = best_params.get("lr", 1e-3)
-            batch_size = best_params.get("batch_size", 32)
-
+            torch.manual_seed(self.random_state)
             model = TorchMLP(
                 input_dim=input_dim,
                 hidden_sizes=hidden_sizes,
-                dropout=dropout,
+                dropout=best_params["dropout"],
             )
 
             _, model = self._train_torch_model(
                 model,
-                X_train_proc,
-                y_train,
-                X_val_proc,
-                y_val,
-                lr=lr,
-                batch_size=batch_size,
+                X_fit_proc,
+                y_fit,
+                X_es_proc,
+                y_inner_val,
+                lr=best_params["lr"],
+                batch_size=best_params["batch_size"],
                 max_epochs=200,
                 patience=20,
             )
 
             model.eval()
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = next(model.parameters()).device
             with torch.no_grad():
                 X_val_t = torch.tensor(X_val_proc, dtype=torch.float32).to(device)
                 logits = model(X_val_t).cpu().numpy()
 
             y_pred_proba = 1.0 / (1.0 + np.exp(-logits))
-            y_pred = (y_pred_proba > 0.5).astype(int)
 
         elif model_name == "LightGBM":
             params = dict(best_params)
+            params["subsample_freq"] = 1
             params["random_state"] = self.random_state
             params["verbose"] = -1
 
-            n_pos = float((y_train == 1).sum())
-            n_neg = float((y_train == 0).sum())
+            n_pos = float((y_fit == 1).sum())
+            n_neg = float((y_fit == 0).sum())
             params["scale_pos_weight"] = n_neg / n_pos if n_pos > 0 else 1.0
 
             model = LGBMClassifier(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "CatBoost":
             params = dict(best_params)
             params["random_state"] = self.random_state
             params["verbose"] = False
+            params["early_stopping_rounds"] = 50
+            params["allow_writing_files"] = False
 
-            n_pos = float((y_train == 1).sum())
-            n_neg = float((y_train == 0).sum())
+            n_pos = float((y_fit == 1).sum())
+            n_neg = float((y_fit == 0).sum())
             params["scale_pos_weight"] = n_neg / n_pos if n_pos > 0 else 1.0
 
             model = CatBoostClassifier(**params)
-            model.fit(X_train_proc, y_train, verbose=False)
+            model.fit(
+                X_fit_proc,
+                y_fit,
+                eval_set=(X_es_proc, y_inner_val),
+                verbose=False,
+            )
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         elif model_name == "ExtraTrees":
             params = dict(best_params)
@@ -1047,14 +1095,14 @@ class HypotensionClassifier:
             params["n_jobs"] = -1
 
             model = ExtraTreesClassifier(**params)
-            model.fit(X_train_proc, y_train)
+            model.fit(X_fit_proc, y_fit)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
-            y_pred = model.predict(X_val_proc)
 
         else:
             raise ValueError(f"Model {model_name} not supported in final training.")
 
-        metrics = self.calculate_metrics(y_val, y_pred, y_pred_proba)
+        # The validation fold is used here, and only here.
+        metrics = self.calculate_metrics(y_val, y_pred_proba)
 
         return {
             "model": model,
@@ -1063,12 +1111,12 @@ class HypotensionClassifier:
             "pca": pca,
             "selector": selector,
             "best_params": best_params,
+            "best_inner_auroc": float(study.best_value),
             "metrics": metrics,
             "feature_mode": feature_mode,
             "feat_dim": feat_dim,
             "predictions": {
                 "proba": y_pred_proba,
-                "class": y_pred,
             },
         }
 
@@ -1084,7 +1132,8 @@ class HypotensionClassifier:
     ):
         """
         Run only ONE fold for a given (model, syndecan, feature_mode).
-        Saves predictions as .npy for ensemble analysis.
+        Saves the fitted model, per-fold metrics (JSON) and out-of-fold
+        probabilities (.npy).
         """
         if fold_to_run < 1 or fold_to_run > self.n_folds:
             raise ValueError(f"fold_to_run must be in [1, {self.n_folds}], got {fold_to_run}")
@@ -1096,16 +1145,20 @@ class HypotensionClassifier:
         model_name = model_config["name"]
         mode_label = self.FEATURE_MODES[feature_mode]
 
+        # Without this column the two arms would be identical and the
+        # syndecan-1 ablation meaningless, so fail loudly.
+        if SYNDECAN_COLUMN not in X.columns:
+            raise ValueError(
+                f"Column '{SYNDECAN_COLUMN}' not found in the data; it is required "
+                "for the with/without syndecan-1 comparison."
+            )
+
         if include_syndecan:
             X_data = X.copy()
             save_path = self.with_syndecan_path
             synd_label = "with_syndecan_1"
         else:
-            X_data = (
-                X.drop([SYNDECAN_COLUMN], axis=1)
-                if SYNDECAN_COLUMN in X.columns
-                else X.copy()
-            )
+            X_data = X.drop([SYNDECAN_COLUMN], axis=1)
             save_path = self.without_syndecan_path
             synd_label = "without_syndecan_1"
 
@@ -1169,6 +1222,8 @@ class HypotensionClassifier:
                 "feat_dim": -1 if feat_dim is None else int(feat_dim),
                 "dim_label": dim_label,
                 "fold": fold_to_run,
+                "best_inner_auroc": result["best_inner_auroc"],
+                "best_params": result["best_params"],
             }
 
             # Save fold model
@@ -1206,7 +1261,7 @@ class HypotensionClassifier:
             )
 
             print(f"  {model_name} | mode={mode_label}, dim={dim_label}:")
-            print(f"    AUC={metrics['auc']:.4f}, Acc={metrics['accuracy']:.4f}, F1={metrics['f1']:.4f}")
+            print(f"    AUROC={metrics['auroc']:.4f}, AUPRC={metrics['auprc']:.4f}, Brier={metrics['brier']:.4f}")
             print(f"    Predictions saved: {pred_file}")
 
             all_metrics[dim_label] = metrics_extended
@@ -1217,263 +1272,81 @@ class HypotensionClassifier:
 
         return all_metrics
 
-    # ==================== ENSEMBLE ANALYSIS ====================
-    def analyze_ensembles(self, include_syndecan, feature_mode=0, feat_dim=None):
-        """
-        Analyze ensemble performance using saved predictions.
-        Creates voting ensembles across all folds.
-        """
-        synd_label = "with_syndecan_1" if include_syndecan else "without_syndecan_1"
-        save_path = self.with_syndecan_path if include_syndecan else self.without_syndecan_path
-        pred_path = os.path.join(save_path, "predictions")
-
-        mode_label = self.FEATURE_MODES[feature_mode]
-        dim_label = "full" if feat_dim is None else str(feat_dim)
-
-        print("\n" + "=" * 60)
-        print(f"ENSEMBLE ANALYSIS: {synd_label} | {mode_label} | dim={dim_label}")
-        print("=" * 60)
-
-        # Collect predictions for all models and folds
-        model_predictions = {}  # model_name -> {fold -> predictions}
-
-        pattern = re.compile(
-            rf"(?P<model>[A-Za-z0-9]+)_{mode_label}_dim{dim_label}_fold(?P<fold>\d+)_pred\.npy"
-        )
-
-        if not os.path.isdir(pred_path):
-            print("Prediction directory not found:", pred_path)
-            return
-
-        for fname in os.listdir(pred_path):
-            if not fname.endswith("_pred.npy"):
-                continue
-
-            m = pattern.match(fname)
-            if not m:
-                continue
-
-            model_name = m.group("model")
-            fold = int(m.group("fold"))
-
-            pred_data = np.load(os.path.join(pred_path, fname), allow_pickle=True).item()
-
-            if model_name not in model_predictions:
-                model_predictions[model_name] = {}
-
-            model_predictions[model_name][fold] = pred_data
-
-        if not model_predictions:
-            print("No predictions found for ensemble analysis.")
-            return
-
-        print(f"Found predictions for {len(model_predictions)} models")
-
-        # Calculate individual model performance
-        model_aucs = {}
-        for model_name, fold_preds in model_predictions.items():
-            aucs = []
-            for _, pred_data in fold_preds.items():
-                y_true = pred_data["y_true"]
-                y_proba = pred_data["y_pred_proba"]
-
-                if len(np.unique(y_true)) == 2:
-                    try:
-                        auc = roc_auc_score(y_true, y_proba)
-                        aucs.append(auc)
-                    except Exception:
-                        pass
-
-            if aucs:
-                model_aucs[model_name] = float(np.mean(aucs))
-                print(f"  {model_name}: Mean AUC = {model_aucs[model_name]:.4f}")
-
-        # Voting Ensemble (average probabilities)
-        print("\n--- Voting Ensemble (All Models) ---")
-        voting_results = []
-
-        for fold in range(1, self.n_folds + 1):
-            fold_probas = []
-            y_true = None
-
-            for model_name, fold_preds in model_predictions.items():
-                if fold not in fold_preds:
-                    continue
-
-                pred_data = fold_preds[fold]
-                fold_probas.append(pred_data["y_pred_proba"])
-
-                if y_true is None:
-                    y_true = pred_data["y_true"]
-
-            if len(fold_probas) > 0 and y_true is not None:
-                avg_proba = np.mean(fold_probas, axis=0)
-
-                if len(np.unique(y_true)) == 2:
-                    try:
-                        auc = roc_auc_score(y_true, avg_proba)
-                        voting_results.append(auc)
-                        print(f"  Fold {fold}: AUC = {auc:.4f}")
-                    except Exception:
-                        pass
-
-        if voting_results:
-            print(f"  Voting Ensemble Mean AUC: {np.mean(voting_results):.4f} ± {np.std(voting_results):.4f}")
-
-        # Top-3 Models Voting Ensemble
-        if len(model_aucs) >= 3:
-            print("\n--- Top-3 Models Voting Ensemble ---")
-            top3_models = sorted(model_aucs.items(), key=lambda x: x[1], reverse=True)[:3]
-            top3_names = [m[0] for m in top3_models]
-            print("  Top 3 models:", ", ".join([f"{n} ({model_aucs[n]:.4f})" for n in top3_names]))
-
-            top3_voting_results = []
-
-            for fold in range(1, self.n_folds + 1):
-                fold_probas = []
-                y_true = None
-
-                for model_name in top3_names:
-                    if model_name in model_predictions and fold in model_predictions[model_name]:
-                        pred_data = model_predictions[model_name][fold]
-                        fold_probas.append(pred_data["y_pred_proba"])
-
-                        if y_true is None:
-                            y_true = pred_data["y_true"]
-
-                if len(fold_probas) == 3 and y_true is not None:
-                    avg_proba = np.mean(fold_probas, axis=0)
-
-                    if len(np.unique(y_true)) == 2:
-                        try:
-                            auc = roc_auc_score(y_true, avg_proba)
-                            top3_voting_results.append(auc)
-                            print(f"  Fold {fold}: AUC = {auc:.4f}")
-                        except Exception:
-                            pass
-
-            if top3_voting_results:
-                print(
-                    f"  Top-3 Voting Ensemble Mean AUC: {np.mean(top3_voting_results):.4f} ± {np.std(top3_voting_results):.4f}"
-                )
-
-        print("\n" + "=" * 60)
-        print("ENSEMBLE ANALYSIS COMPLETED")
-        print("=" * 60 + "\n")
-
     # ==================== AGGREGATION ====================
     def aggregate_all_results(self):
-        """Aggregate results across all folds to a CSV."""
+        """
+        Summarise every per-fold JSON into one CSV.
+
+        One row per (predictor set, model, feature mode, dimension) with the
+        mean and standard deviation across folds of AUROC, AUPRC and Brier
+        score, the outcome prevalence (the no-skill AUPRC; the no-information
+        Brier score is prevalence * (1 - prevalence)), and the change in mean
+        AUROC / AUPRC relative to the same model trained on all predictors.
+        """
         print("\n" + "=" * 60)
         print("AGGREGATING ALL RESULTS")
         print("=" * 60 + "\n")
 
-        def collect_summaries_for_path(path, include_syndecan_flag):
+        records = []
+        for path in (self.with_syndecan_path, self.without_syndecan_path):
             fold_dir = os.path.join(path, "fold_results")
             if not os.path.isdir(fold_dir):
-                return []
-
-            pattern = re.compile(
-                r"^(with_syndecan_1|without_syndecan_1)_"
-                r"(?P<model>[A-Za-z0-9]+)_"
-                r"(?P<mode>nofeat|pca|fs_fclassif|fs_mutual_info)_dim"
-                r"(?P<dim>(?:full|\d+))_fold"
-                r"(?P<fold>\d+)_results\.json$"
-            )
-
-            groups = {}
-
-            for fname in os.listdir(fold_dir):
+                continue
+            for fname in sorted(os.listdir(fold_dir)):
                 if not fname.endswith("_results.json"):
                     continue
-
-                m = pattern.match(fname)
-                if not m:
+                with open(os.path.join(fold_dir, fname), "r") as f:
+                    rec = json.load(f)
+                if not all(k in rec for k in METRIC_KEYS + ("n", "n_events")):
+                    print(f"Skipping {fname}: not written by this version of the pipeline.")
                     continue
+                records.append(rec)
 
-                full_path = os.path.join(fold_dir, fname)
-                with open(full_path, "r") as f:
-                    metrics = json.load(f)
-
-                key = (
-                    metrics["model_name"],
-                    metrics["feature_mode_label"],
-                    metrics["dim_label"],
-                    include_syndecan_flag,
-                )
-
-                groups.setdefault(key, []).append(metrics)
-
-            summaries = []
-            for (model_name, mode_label, dim_label, inc_syn), mets in groups.items():
-                aucs = [m["auc"] for m in mets if not np.isnan(m["auc"])]
-                accs = [m["accuracy"] for m in mets]
-                pres = [m["precision"] for m in mets]
-                recs = [m["recall"] for m in mets]
-                f1s = [m["f1"] for m in mets]
-
-                if aucs:
-                    mean_auc = float(np.mean(aucs))
-                    std_auc = float(np.std(aucs))
-                else:
-                    mean_auc = float("nan")
-                    std_auc = float("nan")
-
-                mean_acc = float(np.mean(accs)) if accs else float("nan")
-                std_acc = float(np.std(accs)) if accs else float("nan")
-                mean_pre = float(np.mean(pres)) if pres else float("nan")
-                std_pre = float(np.std(pres)) if pres else float("nan")
-                mean_rec = float(np.mean(recs)) if recs else float("nan")
-                std_rec = float(np.std(recs)) if recs else float("nan")
-                mean_f1 = float(np.mean(f1s)) if f1s else float("nan")
-                std_f1 = float(np.std(f1s)) if f1s else float("nan")
-
-                best_m = max(
-                    mets,
-                    key=lambda m: m["auc"] if not np.isnan(m["auc"]) else -np.inf,
-                )
-                best_fold = best_m["fold"]
-
-                summaries.append(
-                    {
-                        "model_name": model_name,
-                        "feature_mode_label": mode_label,
-                        "dim_label": dim_label,
-                        "include_syndecan": inc_syn,
-                        "mean_auc": mean_auc,
-                        "std_auc": std_auc,
-                        "mean_accuracy": mean_acc,
-                        "std_accuracy": std_acc,
-                        "mean_precision": mean_pre,
-                        "std_precision": std_pre,
-                        "mean_recall": mean_rec,
-                        "std_recall": std_rec,
-                        "mean_f1": mean_f1,
-                        "std_f1": std_f1,
-                        "best_fold": best_fold,
-                    }
-                )
-            return summaries
-
-        all_summaries = []
-        all_summaries.extend(collect_summaries_for_path(self.with_syndecan_path, 1))
-        all_summaries.extend(collect_summaries_for_path(self.without_syndecan_path, 0))
-
-        if not all_summaries:
+        if not records:
             print("No results found to aggregate.")
             return None
 
-        df = pd.DataFrame(all_summaries)
-        out_file = os.path.join(self.base_path, f"summary_metrics_{self.timestamp}.csv")
-        df.to_csv(out_file, index=False)
-        print(f"Saved aggregated results to {out_file}")
-        return df
+        folds = pd.DataFrame(records)
+        keys = ["include_syndecan", "model_name", "feature_mode", "feature_mode_label", "feat_dim", "dim_label"]
+        grouped = folds.groupby(keys)
 
+        summary = grouped.size().rename("n_folds").to_frame()
+        for m in METRIC_KEYS:
+            summary[f"mean_{m}"] = grouped[m].mean()
+            # Population SD across folds (ddof=0).
+            summary[f"sd_{m}"] = grouped[m].std(ddof=0)
+        summary["prevalence"] = grouped["n_events"].sum() / grouped["n"].sum()
+        summary = summary.reset_index()
+
+        # Change relative to the full-feature model of the same algorithm and
+        # predictor set (zero for the full-feature rows themselves).
+        baseline = summary.loc[
+            summary["feature_mode_label"] == "nofeat",
+            ["include_syndecan", "model_name", "mean_auroc", "mean_auprc"],
+        ].rename(columns={"mean_auroc": "_base_auroc", "mean_auprc": "_base_auprc"})
+        summary = summary.merge(baseline, on=["include_syndecan", "model_name"], how="left")
+        summary["delta_auroc"] = summary["mean_auroc"] - summary["_base_auroc"]
+        summary["delta_auprc"] = summary["mean_auprc"] - summary["_base_auprc"]
+        summary = summary.drop(columns=["_base_auroc", "_base_auprc"])
+
+        summary = summary.sort_values(
+            ["include_syndecan", "model_name", "feature_mode", "feat_dim"],
+            ascending=[False, True, True, True],
+        ).reset_index(drop=True)
+
+        incomplete = int((summary["n_folds"] < self.n_folds).sum())
+        if incomplete:
+            print(f"Note: {incomplete} configuration(s) have fewer than {self.n_folds} folds (see n_folds).")
+
+        out_file = os.path.join(self.base_path, f"summary_metrics_{self.timestamp}.csv")
+        summary.to_csv(out_file, index=False)
+        print(f"Saved aggregated results to {out_file}")
+        return summary
 
 
 def print_usage():
     print("Usage:")
-    print("  1) Run a single fold (intended for SLURM job arrays):")
+    print("  1) Run a single fold (one process per combination, e.g. a cluster job array):")
     print("     python hypotension_pipeline.py MODEL_ID SYNDECAN FOLD_ID FEATURE_MODE")
     print("       MODEL_ID     : 0..8")
     for mid, cfg in HypotensionClassifier.MODELS_CONFIG.items():
@@ -1482,16 +1355,11 @@ def print_usage():
     print("       FOLD_ID      : 1..10")
     print("       FEATURE_MODE : 0 nofeat | 1 pca | 2 fs_fclassif | 3 fs_mutual_info")
     print()
-    print("  2) Ensemble analysis over saved fold predictions:")
-    print("     python hypotension_pipeline.py ensemble SYNDECAN FEATURE_MODE [FEAT_DIM]")
-    print()
-    print("  3) Aggregate every fold result into a single CSV:")
+    print("  2) Aggregate every fold result into a single CSV:")
     print("     python hypotension_pipeline.py aggregate")
     print()
     print("Examples:")
     print("  python hypotension_pipeline.py 0 1 3 0       # model=0, with syndecan_1, fold=3, nofeat")
-    print("  python hypotension_pipeline.py ensemble 1 0  # ensemble, with syndecan_1, nofeat")
-    print("  python hypotension_pipeline.py ensemble 0 2 20")
     print("  python hypotension_pipeline.py aggregate")
     print()
     print("Paths are taken from the HYPOTENSION_DATA and HYPOTENSION_OUTPUT")
@@ -1504,7 +1372,7 @@ if __name__ == "__main__":
     clf = HypotensionClassifier()
     DATA_FILE = DEFAULT_DATA_FILE
 
-    if len(sys.argv) == 5 and sys.argv[1] not in ("ensemble", "aggregate"):
+    if len(sys.argv) == 5 and sys.argv[1] != "aggregate":
         # Single-fold mode, one process per (model, syndecan, fold, feature mode).
         model_id = int(sys.argv[1])
         include_syndecan = bool(int(sys.argv[2]))
@@ -1530,27 +1398,7 @@ if __name__ == "__main__":
             feature_mode=feature_mode,
         )
 
-    elif len(sys.argv) >= 2 and sys.argv[1] == "ensemble":
-        if len(sys.argv) < 4:
-            print("Usage: python hypotension_pipeline.py ensemble SYNDECAN FEATURE_MODE [FEAT_DIM]")
-            sys.exit(1)
-
-        include_syndecan = bool(int(sys.argv[2]))
-        feature_mode = int(sys.argv[3])
-        feat_dim = int(sys.argv[4]) if len(sys.argv) >= 5 else None
-
-        print("[MAIN] Running ensemble analysis:")
-        print(f"       include_syndecan = {include_syndecan}")
-        print(f"       feature_mode     = {feature_mode}")
-        print(f"       feat_dim         = {feat_dim}")
-
-        clf.analyze_ensembles(
-            include_syndecan=include_syndecan,
-            feature_mode=feature_mode,
-            feat_dim=feat_dim,
-        )
-
-    elif len(sys.argv) >= 2 and sys.argv[1] == "aggregate":
+    elif len(sys.argv) == 2 and sys.argv[1] == "aggregate":
         print("[MAIN] Aggregating all fold results into a CSV...")
         clf.aggregate_all_results()
 
