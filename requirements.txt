@@ -1,11 +1,15 @@
-# Pinned to the ranges the study was run with. xgboost is capped below 2.0
-# because the pipeline passes early_stopping_rounds to XGBClassifier.fit().
-numpy>=1.23,<2.0
-pandas>=1.5,<3.0
-openpyxl>=3.1
-scikit-learn>=1.2,<1.6
-xgboost>=1.7,<2.0
-lightgbm>=3.3
-catboost>=1.2
-optuna>=3.2
-torch>=2.0
+# Exact versions used for the reported results (Python 3.11).
+# requirements-lock.txt lists the full environment.
+# xgboost stays below 2.0 because the pipeline passes early_stopping_rounds
+# to XGBClassifier.fit(). PyTorch is the CPU build:
+#   pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+numpy==1.26.4
+pandas==2.2.3
+openpyxl==3.1.5
+scipy==1.17.1
+scikit-learn==1.5.2
+xgboost==1.7.6
+lightgbm==4.6.0
+catboost==1.2.8
+optuna==4.2.1
+torch==2.5.1

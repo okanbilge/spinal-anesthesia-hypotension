@@ -11,6 +11,7 @@ data/*
 *.dta
 
 # Experiment outputs (contain per-patient predictions)
+results/
 experiments/
 fold_splits/
 predictions/
