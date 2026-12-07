@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Machine learning pipeline for the pre-induction prediction of post-spinal
-hypotension in cesarean delivery.
-
-Nine classifiers are evaluated by nested cross-validation. One stratified
-5-fold outer split (seed 42) is shared by every model and by both data files; within each outer
-training fold, Optuna tunes the hyperparameters by stratified 5-fold inner
-cross-validation, and the outer validation fold is used only to evaluate the
-refitted model. Each experiment writes to results/<experiment>/.
-
-See README.md for usage.
+Nested cross-validation of nine classifiers for predicting post-spinal
+hypotension in cesarean delivery. See README.md for usage.
 """
 import argparse
 import glob
@@ -65,31 +57,28 @@ warnings.filterwarnings("ignore")
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 RESULTS_ROOT = os.path.join(PROJECT_ROOT, "results")
 
-# One seed for everything: outer and inner folds, Optuna, the models, the
-# outcome permutation of the negative control and the bootstrap.
+# Used for every random step.
 RANDOM_STATE = 42
 N_OUTER_FOLDS = 5
 N_BOOTSTRAP = 2000
 
-# The two data files have the same rows, row order and outcome; the
-# procedural file adds 9 variables set during the spinal procedure.
 EXPERIMENTS = {
-    # Primary analysis: 114 predictors known before spinal injection.
-    "ana_v2": {
+    # Primary analysis: predictors known before spinal injection.
+    "main": {
         "data": "data/okan_dataset_ana_v2.xlsx",
         "syndecan": (1, 0),
         "feature_modes": (0, 1, 2, 3),
         "permute_outcome": False,
     },
-    # Sensitivity analysis: the same 114 + 9 procedural variables.
-    "islemsel_v2": {
+    # Sensitivity analysis: adds 9 variables set during the procedure.
+    "procedural": {
         "data": "data/okan_dataset_islemsel_v2.xlsx",
         "syndecan": (1,),
         "feature_modes": (0,),
         "permute_outcome": False,
     },
-    # Negative control: main data with the outcome randomly permuted.
-    "karistirilmis_v2": {
+    # Negative control: main data with a permuted outcome.
+    "negative_control": {
         "data": "data/okan_dataset_ana_v2.xlsx",
         "syndecan": (1,),
         "feature_modes": (0,),
@@ -98,14 +87,11 @@ EXPERIMENTS = {
 }
 
 TARGET_COLUMN = "hypotension"
-
-# Biomarker that is kept in the "with_syndecan_1" arm and dropped in the
-# "without_syndecan_1" arm. The column must be present in the data.
 SYNDECAN_COLUMN = "syndecan_1"
 
 
 def git_commit():
-    """Current commit, with '+dirty' if the working tree has changes."""
+    """Current commit, marked '+dirty' if there are uncommitted changes."""
     try:
         def git(*args):
             return subprocess.run(
@@ -118,7 +104,7 @@ def git_commit():
 
 
 class TorchMLP(nn.Module):
-    """Feed-forward MLP (Linear -> BatchNorm -> ReLU -> Dropout blocks) for binary classification."""
+    """Feed-forward network for binary classification."""
 
     def __init__(self, input_dim, hidden_sizes, dropout):
         super().__init__()
@@ -140,47 +126,18 @@ class TorchMLP(nn.Module):
 
 
 class HypotensionClassifier:
-    """
-    Post-spinal hypotension prediction pipeline for one experiment.
-
-    - One stratified 5-fold outer split of the observed outcome (seed 42),
-      identical for every model, feature mode, predictor set and data file;
-      it is written to folds.csv and checked on every call.
-    - Within each training fold, stratified inner 5-fold cross-validation
-      is used for the Optuna search (and early stopping). The best
-      configuration is refitted on the whole training fold; the validation
-      fold is used only to evaluate it.
-    - Out-of-fold probabilities are saved; `aggregate` pools them per
-      configuration.
-
-    Models:
-        0: LogisticRegression
-        1: RandomForest
-        2: XGBoost
-        3: GradientBoosting
-        4: SVM
-        5: NeuralNetwork
-        6: LightGBM
-        7: CatBoost
-        8: ExtraTrees
-
-    feature_mode:
-        0: no feature reduction
-        1: PCA
-        2: SelectKBest(f_classif)
-        3: SelectKBest(mutual_info)
-    """
+    """Runs, stores and summarises one experiment."""
 
     MODELS_CONFIG = {
-        0: {"name": "LogisticRegression", "use_scaler": True, "scaler_type": "standard", "gpu": False},
-        1: {"name": "RandomForest", "use_scaler": False, "scaler_type": "standard", "gpu": False},
-        2: {"name": "XGBoost", "use_scaler": False, "scaler_type": "standard", "gpu": False},
-        3: {"name": "GradientBoosting", "use_scaler": False, "scaler_type": "standard", "gpu": False},
-        4: {"name": "SVM", "use_scaler": True, "scaler_type": "standard", "gpu": False},
-        5: {"name": "NeuralNetwork", "use_scaler": True, "scaler_type": "standard", "gpu": True},
-        6: {"name": "LightGBM", "use_scaler": False, "scaler_type": "standard", "gpu": False},
-        7: {"name": "CatBoost", "use_scaler": False, "scaler_type": "standard", "gpu": False},
-        8: {"name": "ExtraTrees", "use_scaler": False, "scaler_type": "standard", "gpu": False},
+        0: {"name": "LogisticRegression", "use_scaler": True, "scaler_type": "standard"},
+        1: {"name": "RandomForest", "use_scaler": False, "scaler_type": "standard"},
+        2: {"name": "XGBoost", "use_scaler": False, "scaler_type": "standard"},
+        3: {"name": "GradientBoosting", "use_scaler": False, "scaler_type": "standard"},
+        4: {"name": "SVM", "use_scaler": True, "scaler_type": "standard"},
+        5: {"name": "NeuralNetwork", "use_scaler": True, "scaler_type": "standard"},
+        6: {"name": "LightGBM", "use_scaler": False, "scaler_type": "standard"},
+        7: {"name": "CatBoost", "use_scaler": False, "scaler_type": "standard"},
+        8: {"name": "ExtraTrees", "use_scaler": False, "scaler_type": "standard"},
     }
 
     FEATURE_MODES = {
@@ -192,7 +149,7 @@ class HypotensionClassifier:
 
     FEATURE_DIMS = [5, 10, 20, 50]
 
-    # Optuna trials: the same budget for every algorithm.
+    # The same tuning budget for every algorithm.
     N_TRIALS = {
         name: 100
         for name in (
@@ -201,11 +158,9 @@ class HypotensionClassifier:
         )
     }
 
-    # Stratified inner folds within each training fold for the Optuna search.
     N_INNER_FOLDS = 5
 
-    # Off: the event rate is 56.8%, and weighting shifts the predicted
-    # probabilities and so degrades calibration.
+    # Off: the event rate is 57%, and weighting distorts calibration.
     USE_CLASS_WEIGHT = False
 
     def __init__(self, experiment):
@@ -231,9 +186,6 @@ class HypotensionClassifier:
         n_neg = float((y == 0).sum())
         return n_neg / n_pos if (self.USE_CLASS_WEIGHT and n_pos > 0) else 1.0
 
-    # ------------------------------------------------------------------
-    # Utilities
-    # ------------------------------------------------------------------
     @staticmethod
     def get_model_info(model_id=None):
         if model_id is None:
@@ -247,16 +199,13 @@ class HypotensionClassifier:
 
     @staticmethod
     def _write_atomic(path, write):
-        """Write via a private temporary file, so parallel runs never read a partial file."""
+        """Write to a temporary file and rename it, so no reader sees a partial file."""
         tmp = f"{path}.{os.getpid()}.tmp"
         write(tmp)
         os.replace(tmp, path)
 
     def check_manifest(self):
-        """
-        Write run_manifest.json once per experiment (data checksum, seeds and
-        software); refuse to add results from a different data file.
-        """
+        """Record the data checksum and software versions; refuse to mix data files."""
         with open(self.data_file, "rb") as f:
             data_sha256 = hashlib.sha256(f.read()).hexdigest()
 
@@ -301,11 +250,7 @@ class HypotensionClassifier:
         self._write_atomic(path, write)
 
     def make_folds(self, y):
-        """
-        Stratified outer folds of the outcome (seed 42). They depend only on
-        the outcome and the row order, so the experiments on the real outcome
-        all get the same folds. Returns {fold: (train_idx, val_idx)}.
-        """
+        """Stratified outer folds, saved to folds.csv and checked on later calls."""
         skf = StratifiedKFold(n_splits=self.n_folds, shuffle=True, random_state=self.random_state)
         folds = {}
         fold_of_row = np.zeros(len(y), dtype=int)
@@ -313,8 +258,8 @@ class HypotensionClassifier:
             folds[fold] = (train_idx, val_idx)
             fold_of_row[val_idx] = fold
 
-        # satir_no is the 1-based row number in the data file.
-        table = pd.DataFrame({"satir_no": np.arange(1, len(y) + 1), "fold": fold_of_row})
+        # row: 1-based row number in the data file.
+        table = pd.DataFrame({"row": np.arange(1, len(y) + 1), "fold": fold_of_row})
         path = os.path.join(self.base_path, "folds.csv")
         if os.path.exists(path):
             saved = pd.read_csv(path)
@@ -326,11 +271,8 @@ class HypotensionClassifier:
 
     def load_data(self):
         """
-        Predictors, outcome and outer folds. The negative control permutes
-        the outcome first and stratifies its folds on the permuted outcome,
-        exactly as the real analysis does on the real one; folds stratified
-        on the real outcome would leave the permuted events unbalanced across
-        folds and bias the pooled AUROC below 0.5.
+        Predictors, outcome and outer folds. For the negative control the
+        outcome is permuted before the folds are stratified.
         """
         if self._data is None:
             self.check_manifest()
@@ -343,7 +285,7 @@ class HypotensionClassifier:
         return self._data
 
     def save_predictions(self, predictions, y_true, val_idx, model_name, fold, include_syndecan, feature_mode, feat_dim):
-        """Save out-of-fold probabilities as .npy, with the 1-based row numbers."""
+        """Save out-of-fold probabilities."""
         save_path = self.with_syndecan_path if include_syndecan else self.without_syndecan_path
 
         mode_label = self.FEATURE_MODES[feature_mode]
@@ -356,7 +298,7 @@ class HypotensionClassifier:
         )
 
         pred_data = {
-            "satir_no": np.asarray(val_idx) + 1,
+            "row": np.asarray(val_idx) + 1,
             "y_true": y_true,
             "y_pred_proba": predictions["proba"],
             "model_name": model_name,
@@ -377,8 +319,6 @@ class HypotensionClassifier:
         if target not in df.columns:
             raise ValueError(f"Target column '{target}' not found in {file_path}.")
 
-        # No patient is dropped: a missing outcome stops the run (row numbers
-        # must stay the row numbers of the file).
         y = pd.to_numeric(df[target], errors="coerce")
         if y.isna().any() or not set(y.unique()) <= {0, 1}:
             raise ValueError(f"Target column '{target}' must be coded 0 (no hypotension) / 1 (hypotension).")
@@ -408,10 +348,7 @@ class HypotensionClassifier:
         use_scaler=False,
         scaler_type="standard",
     ):
-        """
-        Fit median imputation, feature reduction and scaling on X_train only,
-        and apply the fitted transformers to X_train and X_val.
-        """
+        """Fit imputation, feature reduction and scaling on the training data only."""
         imputer = self.get_imputer()
         X_train_imp = imputer.fit_transform(X_train)
 
@@ -436,7 +373,6 @@ class HypotensionClassifier:
             if feat_dim is None:
                 raise ValueError("feat_dim must be set for FS.")
             k = min(feat_dim, X_train_imp.shape[1])
-            # mutual_info_classif is stochastic; fix its seed for reproducibility.
             score_func = partial(mutual_info_classif, random_state=self.random_state)
             selector = SelectKBest(score_func=score_func, k=k)
             X_train_feat = selector.fit_transform(X_train_imp, y_train)
@@ -494,18 +430,12 @@ class HypotensionClassifier:
         device=None,
     ):
         """
-        Train with AdamW and a pos_weight-ed BCE loss.
-
-        With a validation set: ReduceLROnPlateau and early stopping on
-        validation AUROC; the model is restored to its best epoch.
-        Without one (X_val is None): exactly max_epochs epochs at a constant
-        learning rate.
-
-        Returns (best validation AUROC or NaN, model, number of epochs the
-        returned model was trained for).
+        Train with AdamW. With validation data, stop early on validation AUROC
+        and restore the best epoch; without it, train for max_epochs.
+        Returns (best validation AUROC, model, epochs).
         """
         if device is None:
-            # CPU only: GPU kernels are not bit-for-bit reproducible.
+            # CPU for reproducible results.
             device = torch.device("cpu")
 
         model = model.to(device)
@@ -514,8 +444,7 @@ class HypotensionClassifier:
         y_train_t = torch.tensor(y_train, dtype=torch.float32)
         train_ds = TensorDataset(X_train_t, y_train_t)
 
-        # BatchNorm cannot be trained on a single sample, so drop a trailing
-        # training batch of size one.
+        # BatchNorm cannot train on a batch of one sample.
         drop_last = len(train_ds) % batch_size == 1
         train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=drop_last)
 
@@ -601,16 +530,13 @@ class HypotensionClassifier:
             model.load_state_dict(best_state)
             return best_val_auc, model, best_epoch
 
-        # Validation AUROC never rose above 0.5: the final model is returned.
+        # Validation AUROC never exceeded 0.5.
         return best_val_auc, model, epochs_run
 
     # ==================== SEARCH SPACES ====================
-    # Sized for about 240 patients per inner training set: shallow trees,
-    # learning rates of 0.01-0.3 and explicit regularisation. Suggested names
-    # are the estimator's own argument names, so the refit is simply
-    # {**best_params, **fixed_params}.
-    N_TREES = 500  # random forest and extra trees (not tuned)
-    MAX_BOOSTING_ROUNDS = 1000  # XGBoost, LightGBM, CatBoost: early stopping decides
+    # Sized for about 240 patients per inner training set.
+    N_TREES = 500
+    MAX_BOOSTING_ROUNDS = 1000
     EARLY_STOPPING_ROUNDS = 50
 
     ESTIMATORS = {
@@ -625,83 +551,82 @@ class HypotensionClassifier:
     }
 
     def suggest_params(self, model_name, trial):
-        """Tuned hyperparameters of one Optuna trial (all except the neural network)."""
-        s = trial
+        """Hyperparameters for one Optuna trial (all models except the neural network)."""
         if model_name == "LogisticRegression":
             p = {
-                "C": s.suggest_float("C", 1e-4, 1e2, log=True),
-                "penalty": s.suggest_categorical("penalty", ["l1", "l2", "elasticnet"]),
+                "C": trial.suggest_float("C", 1e-4, 1e2, log=True),
+                "penalty": trial.suggest_categorical("penalty", ["l1", "l2", "elasticnet"]),
             }
             if p["penalty"] == "elasticnet":
-                p["l1_ratio"] = s.suggest_float("l1_ratio", 0.0, 1.0)
+                p["l1_ratio"] = trial.suggest_float("l1_ratio", 0.0, 1.0)
             return p
 
         if model_name in ("RandomForest", "ExtraTrees"):
             p = {
-                "max_depth": s.suggest_int("max_depth", 2, 16),
-                "min_samples_leaf": s.suggest_int("min_samples_leaf", 1, 20),
-                "max_features": s.suggest_categorical("max_features", ["sqrt", "log2", 0.3, 0.5]),
+                "max_depth": trial.suggest_int("max_depth", 2, 16),
+                "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 20),
+                "max_features": trial.suggest_categorical("max_features", ["sqrt", "log2", 0.3, 0.5]),
             }
             if model_name == "RandomForest":
-                p["max_samples"] = s.suggest_float("max_samples", 0.5, 1.0)
+                p["max_samples"] = trial.suggest_float("max_samples", 0.5, 1.0)
             return p
 
         if model_name == "XGBoost":
             return {
-                "max_depth": s.suggest_int("max_depth", 2, 6),
-                "learning_rate": s.suggest_float("learning_rate", 0.01, 0.3, log=True),
-                "subsample": s.suggest_float("subsample", 0.5, 1.0),
-                "colsample_bytree": s.suggest_float("colsample_bytree", 0.3, 1.0),
-                "min_child_weight": s.suggest_int("min_child_weight", 1, 10),
-                "gamma": s.suggest_float("gamma", 0.0, 5.0),
-                "reg_alpha": s.suggest_float("reg_alpha", 1e-3, 10, log=True),
-                "reg_lambda": s.suggest_float("reg_lambda", 1e-3, 10, log=True),
+                "max_depth": trial.suggest_int("max_depth", 2, 6),
+                "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+                "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+                "colsample_bytree": trial.suggest_float("colsample_bytree", 0.3, 1.0),
+                "min_child_weight": trial.suggest_int("min_child_weight", 1, 10),
+                "gamma": trial.suggest_float("gamma", 0.0, 5.0),
+                "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10, log=True),
+                "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10, log=True),
             }
 
         if model_name == "GradientBoosting":
             return {
-                "n_estimators": s.suggest_int("n_estimators", 50, 1000, step=50),
-                "learning_rate": s.suggest_float("learning_rate", 0.01, 0.3, log=True),
-                "max_depth": s.suggest_int("max_depth", 2, 6),
-                "subsample": s.suggest_float("subsample", 0.5, 1.0),
-                "min_samples_leaf": s.suggest_int("min_samples_leaf", 1, 20),
-                "max_features": s.suggest_categorical("max_features", ["sqrt", 0.3, 0.5, None]),
+                "n_estimators": trial.suggest_int("n_estimators", 50, 1000, step=50),
+                "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+                "max_depth": trial.suggest_int("max_depth", 2, 6),
+                "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+                "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 20),
+                "max_features": trial.suggest_categorical("max_features", ["sqrt", 0.3, 0.5, None]),
             }
 
         if model_name == "SVM":
             p = {
-                "kernel": s.suggest_categorical("kernel", ["rbf", "linear"]),
-                "C": s.suggest_float("C", 1e-3, 1e2, log=True),
+                "kernel": trial.suggest_categorical("kernel", ["rbf", "linear"]),
+                "C": trial.suggest_float("C", 1e-3, 1e2, log=True),
             }
             if p["kernel"] == "rbf":
-                p["gamma"] = s.suggest_float("gamma", 1e-4, 1.0, log=True)
+                p["gamma"] = trial.suggest_float("gamma", 1e-4, 1.0, log=True)
             return p
 
         if model_name == "LightGBM":
             return {
-                "learning_rate": s.suggest_float("learning_rate", 0.01, 0.3, log=True),
-                "num_leaves": s.suggest_int("num_leaves", 4, 32),
-                "max_depth": s.suggest_int("max_depth", 2, 6),
-                "min_child_samples": s.suggest_int("min_child_samples", 5, 40),
-                "subsample": s.suggest_float("subsample", 0.5, 1.0),
-                "colsample_bytree": s.suggest_float("colsample_bytree", 0.3, 1.0),
-                "reg_alpha": s.suggest_float("reg_alpha", 1e-3, 10, log=True),
-                "reg_lambda": s.suggest_float("reg_lambda", 1e-3, 10, log=True),
+                "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+                "num_leaves": trial.suggest_int("num_leaves", 4, 32),
+                "max_depth": trial.suggest_int("max_depth", 2, 6),
+                "min_child_samples": trial.suggest_int("min_child_samples", 5, 40),
+                "subsample": trial.suggest_float("subsample", 0.5, 1.0),
+                "colsample_bytree": trial.suggest_float("colsample_bytree", 0.3, 1.0),
+                "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 10, log=True),
+                "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10, log=True),
             }
 
         if model_name == "CatBoost":
             return {
-                "depth": s.suggest_int("depth", 2, 8),
-                "learning_rate": s.suggest_float("learning_rate", 0.01, 0.3, log=True),
-                "l2_leaf_reg": s.suggest_float("l2_leaf_reg", 1.0, 10.0, log=True),
-                "random_strength": s.suggest_float("random_strength", 0.0, 5.0),
-                "bagging_temperature": s.suggest_float("bagging_temperature", 0.0, 1.0),
+                "depth": trial.suggest_int("depth", 2, 8),
+                "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+                "l2_leaf_reg": trial.suggest_float("l2_leaf_reg", 1.0, 10.0, log=True),
+                "random_strength": trial.suggest_float("random_strength", 0.0, 5.0),
+                "bagging_temperature": trial.suggest_float("bagging_temperature", 0.0, 1.0),
             }
 
         raise ValueError(f"Unknown model: {model_name}")
 
     def fixed_params(self, model_name, y):
-        """Arguments that are not tuned (seed, class weighting, tree counts, ...)."""
+        """Parameters that are not tuned."""
         rs, cw, pw = self.random_state, self._class_weight(), self._pos_weight(y)
         return {
             "LogisticRegression": {"solver": "saga", "max_iter": 5000, "tol": 1e-5, "random_state": rs, "class_weight": cw},
@@ -714,8 +639,7 @@ class HypotensionClassifier:
             "GradientBoosting": {"random_state": rs},
             "SVM": {"probability": True, "random_state": rs, "class_weight": cw},
             "LightGBM": {
-                # subsample_freq=1: LightGBM ignores subsample unless bagging is on.
-                # deterministic: the same result whatever the number of CPU threads.
+                # subsample needs subsample_freq; deterministic gives thread-independent results.
                 "n_estimators": self.MAX_BOOSTING_ROUNDS, "subsample_freq": 1, "random_state": rs,
                 "verbose": -1, "deterministic": True, "force_row_wise": True, "scale_pos_weight": pw,
             },
@@ -725,11 +649,15 @@ class HypotensionClassifier:
             },
         }[model_name]
 
+    @staticmethod
+    def _single_thread_predict(model):
+        """Forests sum tree outputs in thread order; one thread makes predictions exactly repeatable."""
+        if isinstance(model, (RandomForestClassifier, ExtraTreesClassifier)):
+            model.set_params(n_jobs=1)
+
     # ==================== OPTUNA OBJECTIVES ====================
-    # Each objective fits on one (inner training, inner validation) pair and
-    # returns the validation AUROC; train_single_model averages it over the
-    # inner folds. Early-stopping models also record, per inner fold, the
-    # number of boosting rounds / epochs at which they stopped.
+    # An objective returns the AUROC on one inner validation fold.
+    # Early-stopping models also record where they stopped.
     @staticmethod
     def _record_stopping_point(trial, n_used):
         stops = trial.user_attrs.get("stopping_points", [])
@@ -770,6 +698,7 @@ class HypotensionClassifier:
             self._record_stopping_point(trial, model.get_best_iteration() + 1)
         else:
             model.fit(X_train_proc, y_train)
+        self._single_thread_predict(model)
 
         if len(np.unique(y_val)) < 2:
             return 0.5
@@ -787,7 +716,6 @@ class HypotensionClassifier:
         )
 
         input_dim = X_train_proc.shape[1]
-        # Seed weight initialisation and mini-batch shuffling.
         torch.manual_seed(self.random_state)
         model, _, _ = self._build_torch_model_from_trial(input_dim, trial)
 
@@ -813,10 +741,7 @@ class HypotensionClassifier:
 
     # ==================== METRICS ====================
     def calculate_metrics(self, y_true, y_pred_proba):
-        """
-        Discrimination (AUROC, AUPRC) and overall accuracy (Brier score) on
-        one validation fold. AUPRC is computed as average precision.
-        """
+        """AUROC, AUPRC and Brier score on one validation fold."""
         y_true = np.asarray(y_true).astype(int)
         y_pred_proba = np.asarray(y_pred_proba, dtype=float)
         both_classes = len(np.unique(y_true)) == 2
@@ -843,23 +768,14 @@ class HypotensionClassifier:
         feat_dim=None,
     ):
         """
-        Tune, refit and evaluate one model on one cross-validation fold.
-
-        X_train / y_train is the training fold and X_val / y_val the
-        validation fold. Each Optuna trial is scored by the mean AUROC over
-        stratified inner folds of the training fold; preprocessing and early
-        stopping happen inside each inner fold. The best configuration is then
-        refitted on the whole training fold, and the validation fold is used
-        for nothing but the final evaluation.
+        Tune by inner cross-validation, refit on the whole training fold and
+        evaluate once on the validation fold.
         """
         print(f"  Training {model_name} | feature_mode={feature_mode}, feat_dim={feat_dim}")
 
         if model_name not in self.N_TRIALS:
             raise ValueError(f"Unknown model: {model_name}")
 
-        # Inner folds of the training fold. They depend only on y_train and
-        # the seed, so they are identical for every model, feature mode and
-        # predictor set.
         inner_cv = StratifiedKFold(
             n_splits=self.N_INNER_FOLDS,
             shuffle=True,
@@ -875,8 +791,6 @@ class HypotensionClassifier:
         objective = partial(self.objective, model_name)
 
         def cv_objective(trial):
-            # Within one trial, every inner fold receives the same
-            # hyperparameters (Optuna returns the already-suggested values).
             aurocs = [
                 objective(
                     trial,
@@ -901,14 +815,10 @@ class HypotensionClassifier:
 
         best_params = study.best_params
 
-        # Early-stopping models (XGBoost, LightGBM, CatBoost, neural network): the refit
-        # uses the mean stopping point of the best trial over the inner folds
-        # as its number of boosting rounds / epochs.
+        # Early-stopping models are refitted with the mean inner stopping point.
         stopping_points = study.best_trial.user_attrs.get("stopping_points")
         refit_iterations = max(1, int(round(np.mean(stopping_points)))) if stopping_points else None
 
-        # Refit preprocessing and model on the whole training fold; the fitted
-        # preprocessing is then applied to the validation fold.
         X_fit_proc, X_val_proc, imputer, scaler, pca, selector = self.preprocess_data(
             X_train,
             y_train,
@@ -920,7 +830,6 @@ class HypotensionClassifier:
         )
         y_fit = y_train
 
-        # Train final model with best params
         if model_name == "NeuralNetwork":
             input_dim = X_fit_proc.shape[1]
             n_layers = best_params["n_layers"]
@@ -933,7 +842,6 @@ class HypotensionClassifier:
                 dropout=best_params["dropout"],
             )
 
-            # No validation data: fixed number of epochs, constant learning rate.
             _, model, _ = self._train_torch_model(
                 model,
                 X_fit_proc,
@@ -956,7 +864,6 @@ class HypotensionClassifier:
 
         else:
             params = {**best_params, **self.fixed_params(model_name, y_fit)}
-            # Early-stopping models: as many rounds as the mean inner stopping point.
             if model_name in ("XGBoost", "LightGBM"):
                 params["n_estimators"] = refit_iterations
             elif model_name == "CatBoost":
@@ -964,9 +871,10 @@ class HypotensionClassifier:
 
             model = self.ESTIMATORS[model_name](**params)
             model.fit(X_fit_proc, y_fit)
+            self._single_thread_predict(model)
             y_pred_proba = model.predict_proba(X_val_proc)[:, 1]
 
-        # The validation fold is used here, and only here.
+        # The only use of the validation fold.
         metrics = self.calculate_metrics(y_val, y_pred_proba)
 
         return {
@@ -989,11 +897,8 @@ class HypotensionClassifier:
     # ==================== ONE CALL ====================
     def run_call(self, model_id, include_syndecan, fold, feature_mode):
         """
-        One (model, predictor set, outer fold, feature mode); feature modes
-        1-3 run every k in FEATURE_DIMS. A configuration whose results JSON
-        exists is skipped, so an interrupted run can simply be restarted.
-        Saves the fitted model, the metrics and best hyperparameters (JSON)
-        and the out-of-fold probabilities (.npy).
+        Run one model, predictor set, outer fold and feature mode. Finished
+        configurations are skipped, so an interrupted run can be restarted.
         """
         if not 1 <= fold <= self.n_folds:
             raise ValueError(f"fold must be in [1, {self.n_folds}], got {fold}")
@@ -1006,8 +911,6 @@ class HypotensionClassifier:
 
         X, y, folds = self.load_data()
 
-        # Without this column the two arms would be identical and the
-        # syndecan-1 ablation meaningless, so fail loudly.
         if SYNDECAN_COLUMN not in X.columns:
             raise ValueError(f"Column '{SYNDECAN_COLUMN}' not found in {self.data_file}.")
 
@@ -1093,7 +996,7 @@ class HypotensionClassifier:
                 result["predictions"], y_val, val_idx, model_name, fold, include_syndecan, feature_mode, feat_dim
             )
 
-            # Written last: the results JSON marks the configuration as done.
+            # Written last: marks the configuration as done.
             def write(tmp):
                 with open(tmp, "w") as f:
                     json.dump(record, f, indent=4)
@@ -1106,7 +1009,7 @@ class HypotensionClassifier:
             )
 
     def run_all(self, model_ids=None, feature_modes=None):
-        """Every call of the experiment, the primary feature mode 0 first."""
+        """Run the whole experiment, feature mode 0 first."""
         model_ids = list(self.MODELS_CONFIG) if model_ids is None else model_ids
         feature_modes = self.config["feature_modes"] if feature_modes is None else feature_modes
         for feature_mode in sorted(feature_modes):
@@ -1119,11 +1022,7 @@ class HypotensionClassifier:
 
     # ==================== AGGREGATION ====================
     def collect_predictions(self):
-        """
-        One row per patient, model, predictor set, feature mode and k: the
-        out-of-fold prediction. Checks that every prediction sits in its
-        fold of folds.csv.
-        """
+        """All out-of-fold predictions, checked against folds.csv."""
         rows = []
         for path in (self.with_syndecan_path, self.without_syndecan_path):
             for f in sorted(glob.glob(os.path.join(path, "predictions", "*_pred.npy"))):
@@ -1131,7 +1030,7 @@ class HypotensionClassifier:
                 rows.append(
                     pd.DataFrame(
                         {
-                            "satir_no": p["satir_no"],
+                            "row": p["row"],
                             "fold": p["fold"],
                             "model": p["model_name"],
                             "syndecan": int(p["include_syndecan"]),
@@ -1146,21 +1045,16 @@ class HypotensionClassifier:
             return None
 
         long = pd.concat(rows, ignore_index=True)
-        folds = self.read_folds().set_index("satir_no")["fold"]
-        if not (long["fold"].values == folds.loc[long["satir_no"]].values).all():
+        folds = self.read_folds().set_index("row")["fold"]
+        if not (long["fold"].values == folds.loc[long["row"]].values).all():
             raise RuntimeError(f"Predictions in {self.base_path} do not match folds.csv.")
-        return long.sort_values(CONFIG_KEYS + ["satir_no"]).reset_index(drop=True)
+        return long.sort_values(CONFIG_KEYS + ["row"]).reset_index(drop=True)
 
     def read_folds(self):
         return pd.read_csv(os.path.join(self.base_path, "folds.csv"))
 
     def aggregate(self):
-        """
-        Write predictions.csv (every out-of-fold prediction), summary.csv
-        (one row per configuration), calibration_curve.csv, net_benefit.csv
-        and, when both predictor sets were run, syndecan_delta.csv (paired
-        AUROC and AUPRC differences, with minus without).
-        """
+        """Write predictions, summary metrics, calibration and decision-curve tables and the syndecan-1 comparison."""
         long = self.collect_predictions()
         if long is None:
             print(f"No predictions found in {self.base_path}.")
@@ -1199,7 +1093,7 @@ NET_BENEFIT_THRESHOLDS = np.round(np.arange(0.05, 0.951, 0.05), 2)
 
 
 def auroc(y, p):
-    """AUROC as the Mann-Whitney statistic (ties count one half); equals roc_auc_score."""
+    """Mann-Whitney AUROC (same as roc_auc_score)."""
     ranks = rankdata(p)
     n_pos = y.sum()
     n_neg = len(y) - n_pos
@@ -1207,7 +1101,7 @@ def auroc(y, p):
 
 
 def auprc(y, p):
-    """AUPRC as average precision; equals average_precision_score."""
+    """Average precision (same as average_precision_score)."""
     order = np.argsort(-p, kind="mergesort")
     y, p = y[order], p[order]
     last_of_tie = np.r_[np.flatnonzero(np.diff(p)), len(p) - 1]
@@ -1218,7 +1112,7 @@ def auprc(y, p):
 
 
 def bootstrap_indices(n):
-    """The same N_BOOTSTRAP resamples of patients (seed 42) for every configuration."""
+    """Patient resamples, identical for every configuration."""
     rng = np.random.default_rng(RANDOM_STATE)
     return [rng.integers(0, n, n) for _ in range(N_BOOTSTRAP)]
 
@@ -1228,7 +1122,7 @@ def _ci(values):
 
 
 def _logit_fit(X, y, offset=None):
-    """Maximum-likelihood logistic regression by Newton-Raphson."""
+    """Logistic regression by Newton-Raphson."""
     off = np.zeros(len(y)) if offset is None else offset
     b = np.zeros(X.shape[1])
     for _ in range(100):
@@ -1240,28 +1134,23 @@ def _logit_fit(X, y, offset=None):
     return b
 
 
-def _complete_configs(long, n_patients):
-    """(key, y, p) per configuration in which every patient has a prediction, ordered by satir_no."""
+def _complete_configs(long, n_patients, report=False):
+    """Configurations with a prediction for every patient, sorted by row."""
     for key, g in long.groupby(CONFIG_KEYS):
         if len(g) != n_patients:
-            print(f"Incomplete, skipped: {dict(zip(CONFIG_KEYS, key))} ({len(g)}/{n_patients} patients)")
+            if report:
+                print(f"Incomplete, skipped: {dict(zip(CONFIG_KEYS, key))} ({len(g)}/{n_patients} patients)")
             continue
-        g = g.sort_values("satir_no")
-        assert (g.satir_no.values == np.arange(1, n_patients + 1)).all(), key
+        g = g.sort_values("row")
+        assert (g.row.values == np.arange(1, n_patients + 1)).all(), key
         yield key, g, g.y_true.values, g.y_pred.values
 
 
 def summarise(long, n_patients):
-    """
-    One row per configuration: pooled out-of-fold AUROC, AUPRC and Brier
-    score, each with a bootstrap 95% CI; fold mean and SD of AUROC
-    (secondary); the no-information Brier score prevalence * (1 - prevalence),
-    which is also the no-skill AUPRC; calibration slope and intercept
-    (logistic recalibration on the logit of the prediction).
-    """
+    """Pooled metrics with bootstrap 95% CIs and calibration, one row per configuration."""
     boot = bootstrap_indices(n_patients)
     out = []
-    for key, g, y, p in _complete_configs(long, n_patients):
+    for key, g, y, p in _complete_configs(long, n_patients, report=True):
         lp = np.log(np.clip(p, 1e-6, 1 - 1e-6) / (1 - np.clip(p, 1e-6, 1 - 1e-6)))
         brier = (y - p) ** 2
         auc_low, auc_high = _ci([auroc(y[i], p[i]) for i in boot])
@@ -1286,7 +1175,7 @@ def summarise(long, n_patients):
                 brier_ci_low=brier_low,
                 brier_ci_high=brier_high,
                 brier_no_information=y.mean() * (1 - y.mean()),
-                # Undefined when every patient gets the same prediction.
+                # Undefined for constant predictions.
                 calibration_slope=(
                     _logit_fit(np.column_stack([np.ones(len(y)), lp]), y.astype(float))[1]
                     if np.ptp(lp) > 1e-8 else np.nan
@@ -1298,7 +1187,7 @@ def summarise(long, n_patients):
 
 
 def calibration_table(long, n_patients):
-    """Observed event rate against mean predicted risk in tenths of predicted risk, per configuration."""
+    """Observed vs. mean predicted risk by tenths of predicted risk."""
     out = []
     for key, g, y, p in _complete_configs(long, n_patients):
         bins = pd.qcut(p, 10, labels=False, duplicates="drop")
@@ -1312,11 +1201,7 @@ def calibration_table(long, n_patients):
 
 
 def net_benefit(long, n_patients):
-    """
-    Decision curve: net benefit TP/n - FP/n * t / (1 - t) of the model and
-    of treating everyone, per configuration and threshold t (treating no one
-    has net benefit 0).
-    """
+    """Decision curve: net benefit of the model and of treating everyone."""
     out = []
     for key, g, y, p in _complete_configs(long, n_patients):
         n = len(y)
@@ -1335,18 +1220,14 @@ def net_benefit(long, n_patients):
 
 
 def paired_delta(a, b, keys, n_patients, label_a, label_b):
-    """
-    AUROC and AUPRC of b minus a on the same patients, per configuration,
-    with paired bootstrap 95% CIs (the same resamples for both). The outcome
-    must be identical in a and b.
-    """
+    """AUROC and AUPRC differences (b - a) on the same patients, with paired bootstrap 95% CIs."""
     boot = bootstrap_indices(n_patients)
-    merged = a.merge(b, on=keys + ["satir_no"], suffixes=("_a", "_b"))
+    merged = a.merge(b, on=keys + ["row"], suffixes=("_a", "_b"))
     out = []
     for key, g in merged.groupby(keys):
         if len(g) != n_patients:
             continue
-        g = g.sort_values("satir_no")
+        g = g.sort_values("row")
         if not (g.y_true_a.values == g.y_true_b.values).all():
             raise ValueError(f"Outcomes differ between the compared predictions: {dict(zip(keys, key))}")
         y, pa, pb = g.y_true_a.values, g.y_pred_a.values, g.y_pred_b.values
@@ -1365,10 +1246,7 @@ def paired_delta(a, b, keys, n_patients, label_a, label_b):
 
 
 def compare_experiments(exp_a, exp_b):
-    """
-    Paired AUROC and AUPRC differences, exp_b minus exp_a, for every configuration run
-    in both, on the same patients and outer folds.
-    """
+    """Paired comparison of two experiments with the same outcome and folds."""
     a, b = HypotensionClassifier(exp_a), HypotensionClassifier(exp_b)
     folds = a.read_folds()
     if not folds.equals(b.read_folds()):

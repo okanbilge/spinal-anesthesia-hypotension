@@ -48,12 +48,12 @@ analyses, each run with k = 5, 10, 20 and 50, and all are reported.
 
 | Experiment | Data | Predictors | Syndecan-1 | Feature modes | Purpose |
 | --- | --- | --- | --- | --- | --- |
-| `ana_v2` | `okan_dataset_ana_v2.xlsx` | 114 | with and without | 0–3 | primary analysis |
-| `islemsel_v2` | `okan_dataset_islemsel_v2.xlsx` | 114 + 9 procedural | with | 0 | sensitivity: variables set during the spinal procedure (bupivacaine and fentanyl volume and dose, number of punctures, needle type and gauge, operator experience, puncture level) |
-| `karistirilmis_v2` | `okan_dataset_ana_v2.xlsx`, outcome permuted (seed 42) | 114 | with | 0 | negative control: AUROC should be near 0.50 |
+| `main` | `okan_dataset_ana_v2.xlsx` | 114 | with and without | 0–3 | primary analysis |
+| `procedural` | `okan_dataset_islemsel_v2.xlsx` | 114 + 9 procedural | with | 0 | sensitivity: variables set during the spinal procedure (bupivacaine and fentanyl volume and dose, number of punctures, needle type and gauge, operator experience, puncture level) |
+| `negative_control` | `okan_dataset_ana_v2.xlsx`, outcome permuted (seed 42) | 114 | with | 0 | negative control: AUROC should be near 0.50 |
 
-The two data files have the same rows, row order and outcome, so `ana_v2` and
-`islemsel_v2` use the same outer folds and their predictions can be compared
+The two data files have the same rows, row order and outcome, so `main` and
+`procedural` use the same outer folds and their predictions can be compared
 patient by patient. The negative control stratifies its folds on the permuted
 outcome, as the real analysis does on the real one.
 
@@ -109,18 +109,18 @@ expected files.
 ```bash
 # Run an experiment. Finished parts are skipped, so an interrupted run
 # can simply be restarted. Mode 0 (primary) runs first.
-python hypotension_pipeline.py run ana_v2
-python hypotension_pipeline.py run islemsel_v2
-python hypotension_pipeline.py run karistirilmis_v2
+python hypotension_pipeline.py run main
+python hypotension_pipeline.py run procedural
+python hypotension_pipeline.py run negative_control
 
 # Optional: split a run across terminals or machines.
-python hypotension_pipeline.py run ana_v2 --models 0 1 2 --modes 0
+python hypotension_pipeline.py run main --models 0 1 2 --modes 0
 
 # Pooled metrics per experiment
-python hypotension_pipeline.py aggregate ana_v2
+python hypotension_pipeline.py aggregate main
 
 # What the 9 procedural variables add (paired, same patients and folds)
-python hypotension_pipeline.py compare ana_v2 islemsel_v2
+python hypotension_pipeline.py compare main procedural
 ```
 
 Outputs in `results/<experiment>/`:
@@ -128,7 +128,7 @@ Outputs in `results/<experiment>/`:
 | File | Content |
 | --- | --- |
 | `run_manifest.json` | data checksum, seeds, code commit, package versions, hardware |
-| `folds.csv` | outer fold of every patient (`satir_no` = row in the data file) |
+| `folds.csv` | outer fold of every patient (`row` = row number in the data file) |
 | `predictions.csv` | every out-of-fold prediction |
 | `summary.csv` | one row per model, predictor set, feature mode and k |
 | `calibration_curve.csv` | observed vs. predicted risk by tenths of predicted risk |
