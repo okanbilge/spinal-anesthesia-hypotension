@@ -538,6 +538,7 @@ class HypotensionClassifier:
     N_TREES = 500
     MAX_BOOSTING_ROUNDS = 1000
     EARLY_STOPPING_ROUNDS = 50
+    MAX_ATTEMPTS = 3
 
     ESTIMATORS = {
         "LogisticRegression": LogisticRegression,
@@ -943,18 +944,27 @@ class HypotensionClassifier:
                 continue
 
             print(f"\n>>> {self.experiment}: {exp_name}")
-            start = time.time()
-            result = self.train_single_model(
-                model_name,
-                X_train_raw,
-                y_train,
-                X_val_raw,
-                y_val,
-                use_scaler=model_config.get("use_scaler", False),
-                scaler_type=model_config.get("scaler_type", "standard"),
-                feature_mode=feature_mode,
-                feat_dim=feat_dim,
-            )
+            # A sporadic native-library crash restarts the configuration from scratch;
+            # the seeded study makes the retry give the same result.
+            for attempt in range(1, self.MAX_ATTEMPTS + 1):
+                start = time.time()
+                try:
+                    result = self.train_single_model(
+                        model_name,
+                        X_train_raw,
+                        y_train,
+                        X_val_raw,
+                        y_val,
+                        use_scaler=model_config.get("use_scaler", False),
+                        scaler_type=model_config.get("scaler_type", "standard"),
+                        feature_mode=feature_mode,
+                        feat_dim=feat_dim,
+                    )
+                    break
+                except Exception as ex:
+                    if attempt == self.MAX_ATTEMPTS:
+                        raise
+                    print(f"    Attempt {attempt} failed ({type(ex).__name__}: {ex}); retrying.")
             elapsed = time.time() - start
 
             metrics = result["metrics"]
