@@ -138,6 +138,22 @@ Outputs in `results/<experiment>/`:
 
 `compare` writes `results/compare_<B>_vs_<A>.csv`.
 
+### Exploratory analyses
+
+Run after the primary results were seen and reported as exploratory:
+
+- `diagnostics/tuning_ablation.py`: traces the AUROC of 0.69 reported by the first
+  pipeline, which tuned hyperparameters on the outer fold it reported.
+- `main_derived` and `procedural_derived`: the main and procedural experiments with
+  BMI, shock index, mean arterial and pulse pressure, comorbidity and medication counts
+  (and bupivacaine dose per height), without binary columns positive in fewer than five patients.
+- `diagnostics/extra_models.py`: FLAML AutoML (inner 5-fold CV, 200 iterations) and the
+  mean probability of the nine models, saved alongside the pipeline's predictions.
+
+```bash
+bash diagnostics/run_exploratory.sh python
+```
+
 The descriptive statistics, the Firth regression and the figures are not part
 of this repository.
 

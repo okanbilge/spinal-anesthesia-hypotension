@@ -13,3 +13,4 @@ lightgbm==4.6.0
 catboost==1.2.8
 optuna==4.2.1
 torch==2.5.1
+flaml==2.8.0  # exploratory AutoML; install with --no-deps

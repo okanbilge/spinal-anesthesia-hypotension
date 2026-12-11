@@ -84,7 +84,50 @@ EXPERIMENTS = {
         "feature_modes": (0,),
         "permute_outcome": True,
     },
+    # Exploratory: main and procedural with derived clinical features (see add_derived_features).
+    "main_derived": {
+        "data": "data/okan_dataset_ana_v2.xlsx",
+        "syndecan": (1,),
+        "feature_modes": (0,),
+        "permute_outcome": False,
+        "derived_features": True,
+    },
+    "procedural_derived": {
+        "data": "data/okan_dataset_islemsel_v2.xlsx",
+        "syndecan": (1,),
+        "feature_modes": (0,),
+        "permute_outcome": False,
+        "derived_features": True,
+    },
 }
+
+# Binary columns with fewer positive patients are dropped in the derived-feature experiments.
+MIN_POSITIVE = 5
+
+
+def add_derived_features(X):
+    """
+    Add BMI, shock index, mean arterial pressure, pulse pressure, comorbidity and
+    medication counts (and bupivacaine dose per height when present), then drop
+    rare binary columns. The outcome is not used.
+    """
+    X = X.copy()
+    cols = list(X.columns)
+    diseases = cols[cols.index("aritmi"):cols.index("talasemi_tasiyici") + 1]
+    drugs = cols[cols.index("oral_demir_preperati"):cols.index("penisilin_im") + 1]
+
+    X["bmi"] = X["kilo"] / X["boy"] ** 2
+    X["shock_index"] = X["giris_nabiz"] / X["giris_sistolik"]
+    X["mean_arterial_pressure"] = (X["giris_sistolik"] + 2 * X["giris_diastolik"]) / 3
+    X["pulse_pressure"] = X["giris_sistolik"] - X["giris_diastolik"]
+    X["n_comorbidities"] = X[diseases].sum(axis=1)
+    X["n_medications"] = X[drugs].sum(axis=1)
+    if "heavy_bupivakain_doz_mg" in X:
+        X["bupivacaine_mg_per_m"] = X["heavy_bupivakain_doz_mg"] / X["boy"]
+
+    binary = [c for c in X if X[c].dropna().isin([0, 1]).all()]
+    rare = [c for c in binary if X[c].sum() < MIN_POSITIVE]
+    return X.drop(columns=rare)
 
 TARGET_COLUMN = "hypotension"
 SYNDECAN_COLUMN = "syndecan_1"
@@ -325,6 +368,8 @@ class HypotensionClassifier:
         y = y.astype(int)
         X = df.drop([target], axis=1)
         X = X.apply(pd.to_numeric, errors="coerce")
+        if self.config.get("derived_features"):
+            X = add_derived_features(X)
 
         return X, y
 
