@@ -34,6 +34,11 @@ N_SEEDS = 20
 PRIMARY = dict(syndecan=1, feature_mode=0, feat_dim=-1)
 
 
+def primary_free(df, models):
+    """Syndecan-1 rows of the reduction modes, which primary() leaves out."""
+    return df[(df.syndecan == 1) & df.feature_mode.isin(list(REDUCTION_MODES)) & df.model.isin(models)]
+
+
 def primary(df):
     return df[(df.syndecan == 1) & (df.feature_mode == 0) & (df.feat_dim == -1)]
 
@@ -330,6 +335,51 @@ def figures():
     fig.tight_layout()
     _save(fig, "figure_feature_reduction")
     plt.close(fig)
+
+    # Supplementary: bootstrap rainclouds of the same configurations, one figure per metric.
+    from scipy.stats import gaussian_kde
+    preds = main[main.model.isin(models)]
+    preds = pd.concat([preds, primary_free(pd.read_csv(os.path.join(hp.RESULTS_ROOT, "main", "predictions.csv")), models)])
+    boot = hp.bootstrap_indices(preds.row.nunique())
+    width = 0.8 / (len(REDUCTION_MODES) + 1)
+    for metric, func in (("AUROC", hp.auroc), ("AUPRC", hp.auprc)):
+        fig, axes = plt.subplots(3, 3, figsize=(9.6, 8.0), sharex=True, sharey=True)
+        grid = np.linspace(0.3, 0.95, 300)
+        for ax, model in zip(axes.flat, models):
+            cells = [(x_all, 0, -1, GRAY)] + [
+                (xpos[d] + (j - (len(REDUCTION_MODES) - 1) / 2) * width, mode, d, color)
+                for j, (mode, (_, color)) in enumerate(REDUCTION_MODES.items()) for d in dims]
+            for x0, mode, dim, color in cells:
+                g = preds[(preds.model == model) & (preds.feature_mode == mode) & (preds.feat_dim == dim)].sort_values("row")
+                if g.empty:
+                    continue
+                y, p = g.y_true.values, g.y_pred.values
+                values = np.array([func(y[i], p[i]) for i in boot])
+                density = gaussian_kde(values)(grid)
+                keep = density > 0.01 * density.max()
+                right = x0 + 0.9 * width * density[keep] / density.max()
+                ax.fill_betweenx(grid[keep], x0, right, color=color, alpha=0.35, linewidth=0)
+                ax.plot(right, grid[keep], color=color, linewidth=0.8)
+                low, high = np.percentile(values, [2.5, 97.5])
+                ax.vlines(x0, low, high, color=INK, linewidth=0.8)
+                ax.plot(x0, func(y, p), "o", color=color, markersize=3.5, markeredgecolor=INK, markeredgewidth=0.6)
+            ax.set_title(LABELS.get(model, model), loc="left", fontsize=9, color=INK)
+            _style(ax)
+            ax.grid(axis="x", visible=False)
+        for ax in axes[-1]:
+            ax.set_xticks(list(range(len(dims))) + [x_all], [str(int(d)) for d in dims] + ["All\n(114)"])
+            ax.set_xlabel("Number of predictors or components", fontsize=8, color=INK)
+        for ax in axes[:, 0]:
+            ax.set_ylabel(f"{metric} (95% bootstrap CI)", fontsize=8, color=INK)
+        handles = [plt.Line2D([], [], color=c, marker="o", linestyle="", markeredgecolor=INK) for _, c in REDUCTION_MODES.values()]
+        handles.append(plt.Line2D([], [], color=GRAY, marker="o", linestyle="", markeredgecolor=INK))
+        fig.legend(handles, [l for l, _ in REDUCTION_MODES.values()] + ["All predictors, no reduction"],
+                   loc="lower center", ncol=len(handles), fontsize=7.5, frameon=False, bbox_to_anchor=(0.5, -0.03))
+        fig.text(0.01, -0.07, "Internal validation: pooled out-of-fold predictions, 370 patients, 5 outer folds; "
+                 "2000 bootstrap resamples. Predictors include syndecan-1.", fontsize=7, color="#666666")
+        fig.tight_layout()
+        _save(fig, f"figure_feature_reduction_raincloud_{metric.lower()}")
+        plt.close(fig)
 
     # Supplementary: permutation null distribution.
     null = pd.read_csv(os.path.join(OUT, "permutation_null.csv")).auroc
