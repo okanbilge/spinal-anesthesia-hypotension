@@ -260,16 +260,13 @@ def figures():
     axes[2].axhline(0, color=GRAY, linewidth=1.5, linestyle=":", label="Treat none")
     axes[0].plot([0, 1], [0, 1], color=GRAY, linewidth=1, linestyle="--")
     axes[1].plot([0, 1], [0, 1], color=GRAY, linewidth=1, linestyle="--")
-    axes[0].set(xlabel="1 - specificity", ylabel="Sensitivity", title="Discrimination")
-    axes[1].set(xlabel="Predicted risk", ylabel="Observed proportion", title="Calibration (tenths of risk)",
+    axes[0].set(xlabel="1 - specificity", ylabel="Sensitivity")
+    axes[1].set(xlabel="Predicted risk", ylabel="Observed proportion",
                 xlim=(0, 1), ylim=(0, 1))
-    axes[2].set(xlabel="Threshold probability", ylabel="Net benefit", title="Decision curve", ylim=(-0.05, 0.6))
-    for ax in axes:
+    axes[2].set(xlabel="Threshold probability", ylabel="Net benefit", ylim=(-0.05, 0.6))
+    for ax, title in zip(axes, ["Discrimination", "Calibration (tenths of risk)", "Decision curve"]):
         _style(ax)
-        ax.title.set_fontsize(9)
-        ax.title.set_color(INK)
-        ax.title.set_horizontalalignment("left")
-        ax.set_title(ax.get_title(), loc="left", fontsize=9, color=INK)
+        ax.set_title(title, loc="left", fontsize=9, color=INK)
         ax.xaxis.label.set_fontsize(9)
         ax.yaxis.label.set_fontsize(9)
     axes[0].legend(fontsize=7, frameon=False, loc="lower right")
