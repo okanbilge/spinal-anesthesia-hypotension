@@ -304,6 +304,36 @@ def figures():
     _save(fig, "figure_permutation_null")
     plt.close(fig)
 
+    # Supplementary: raincloud of pooled AUROC, chance (permuted outcomes) against real outcomes over 20 fold seeds.
+    from scipy.stats import gaussian_kde
+    seeds_table = pd.read_csv(os.path.join(OUT, "seed_variation.csv"))
+    clouds = [("Permuted outcome\nL2 logistic, 200 permutations", null.values, GRAY),
+              ("L2 logistic, 114 predictors\n20 fold seeds", seeds_table.auroc_l2_logistic.values, ORANGE),
+              ("Clinical logistic, 5 predictors\n20 fold seeds", seeds_table.auroc_clinical.values, BLUE)]
+    rng = np.random.default_rng(hp.RANDOM_STATE)
+    fig, ax = plt.subplots(figsize=(6.0, 3.6))
+    grid = np.linspace(0.36, 0.68, 300)
+    for i, (label, values, color) in enumerate(clouds):
+        y0 = len(clouds) - 1 - i
+        density = gaussian_kde(values)(grid)
+        ax.fill_between(grid, y0 + 0.08, y0 + 0.08 + 0.55 * density / density.max(), color=color, alpha=0.35, linewidth=0)
+        ax.plot(grid, y0 + 0.08 + 0.55 * density / density.max(), color=color, linewidth=1.5)
+        ax.boxplot(values, vert=False, positions=[y0], widths=0.1, showfliers=False, patch_artist=True,
+                   boxprops=dict(facecolor="white", edgecolor=INK, linewidth=1), medianprops=dict(color=INK, linewidth=1.5),
+                   whiskerprops=dict(color=INK, linewidth=1), capprops=dict(color=INK, linewidth=1))
+        ax.scatter(values, y0 - 0.2 + rng.uniform(-0.07, 0.07, len(values)), s=12, color=color,
+                   edgecolor="white", linewidth=0.5, zorder=3)
+    ax.axvline(0.5, color=GRAY, linewidth=1, linestyle="--")
+    ax.set_yticks(range(len(clouds)), [f"{c[0]}\nmedian {np.median(c[1]):.3f}" for c in clouds][::-1])
+    ax.set_xlim(0.36, 0.68)
+    ax.set_ylim(-0.45, len(clouds) - 0.25)
+    ax.set_xlabel("Pooled out-of-fold AUROC, 370 patients", fontsize=9, color=INK)
+    ax.set_title("Chance versus real outcomes", fontsize=9, color=INK, loc="left")
+    _style(ax)
+    ax.grid(axis="y", visible=False)
+    _save(fig, "figure_raincloud_auroc")
+    plt.close(fig)
+
 
 if __name__ == "__main__":
     steps = {"clinical": clinical, "importance": importance, "permutation": permutation, "seeds": seeds,
