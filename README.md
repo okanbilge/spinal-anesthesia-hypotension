@@ -154,8 +154,23 @@ Run after the primary results were seen and reported as exploratory:
 bash diagnostics/run_exploratory.sh python
 ```
 
-The descriptive statistics, the Firth regression and the figures are not part
-of this repository.
+### Manuscript analyses
+
+`paper_analyses.py` writes to `results/paper/`:
+
+| Step | Output |
+| --- | --- |
+| `clinical` | five-predictor logistic model (`psh_var`, `psh_bilinmiyor`, age, baseline systolic pressure and heart rate) on the same outer folds; `ml_vs_clinical.csv` |
+| `importance` | permutation importance (held-out AUROC) of the fitted mode-0 models |
+| `permutation` | permutation test, 200 permuted outcomes, penalized logistic model |
+| `seeds` | pooled AUROC of the fast models over 20 fold seeds |
+| `sample_size` | minimum sample size by Riley et al. (BMJ 2020) |
+| `figures` | procedural difference, ROC/calibration/decision curves, importance, permutation null |
+
+`diagnostics/seed_check.py SEED` reruns the primary analysis with another seed.
+`bash diagnostics/run_paper.sh python` runs all of these.
+
+The descriptive statistics and the Firth regression are not part of this repository.
 
 ## Citation
 
