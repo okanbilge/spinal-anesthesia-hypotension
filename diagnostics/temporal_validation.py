@@ -8,6 +8,7 @@ Specified before the validation set was scored:
 
 Usage: python diagnostics/temporal_validation.py run main|procedural
        python diagnostics/temporal_validation.py summary
+       python diagnostics/temporal_validation.py figure    ROC and PR curves, internal beside temporal
 Results in results/temporal/.
 """
 
@@ -90,8 +91,59 @@ def summary():
     print(f"Saved temporal results in {hp.RESULTS_ROOT}")
 
 
+def figure():
+    """ROC and precision-recall curves: internal (pooled outer folds) beside temporal validation."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from sklearn.metrics import precision_recall_curve, roc_curve
+    import paper_analyses as pa
+
+    plt.rcParams["font.family"] = "Arial"
+    internal = pa.primary(pd.read_csv(os.path.join(ROOT, "results", "main", "predictions.csv")))
+    internal_summary = pa.primary(pd.read_csv(os.path.join(ROOT, "results", "main", "summary.csv"))).set_index("model")
+    temporal = validation_predictions("main")
+    temporal_summary = pd.read_csv(os.path.join(hp.RESULTS_ROOT, "temporal_summary.csv"))
+    temporal_summary = temporal_summary[temporal_summary.experiment == "main"].set_index("model")
+    columns = [("Internal validation", internal, internal_summary, "370 patients, pooled over 5 outer folds"),
+               ("Temporal validation", temporal, temporal_summary, "last 74 patients, models built on the first 296")]
+
+    fig, axes = plt.subplots(2, 2, figsize=(7.6, 7.0))
+    for col, (name, preds, summ, note) in enumerate(columns):
+        roc_ax, pr_ax = axes[0, col], axes[1, col]
+        for model, (label, color) in pa.FIGURE_MODELS.items():
+            g = preds[preds.model == model]
+            s = summ.loc[model]
+            fpr, tpr, _ = roc_curve(g.y_true, g.y_pred)
+            roc_ax.plot(fpr, tpr, color=color, linewidth=2,
+                        label=f"{label}\nAUROC {s.auroc:.2f} ({s.auroc_ci_low:.2f}-{s.auroc_ci_high:.2f})")
+            precision, recall, _ = precision_recall_curve(g.y_true, g.y_pred)
+            pr_ax.step(recall, precision, where="post", color=color, linewidth=2,
+                       label=f"{label}\nAUPRC {s.auprc:.2f} ({s.auprc_ci_low:.2f}-{s.auprc_ci_high:.2f})")
+        prevalence = preds[preds.model == "ClinicalLR"].y_true.mean()
+        roc_ax.plot([0, 1], [0, 1], color=pa.GRAY, linewidth=1, linestyle="--")
+        pr_ax.axhline(prevalence, color=pa.GRAY, linewidth=1, linestyle="--")
+        pr_ax.text(0.02, prevalence - 0.015, f"Event rate {prevalence:.2f}", fontsize=7, color="#666666", va="top")
+        roc_ax.set(xlabel="1 - specificity", ylabel="Sensitivity", xlim=(0, 1), ylim=(0, 1.02))
+        pr_ax.set(xlabel="Recall (sensitivity)", ylabel="Precision (PPV)", xlim=(0, 1), ylim=(0, 1.02))
+        roc_ax.set_title(f"{name}: ROC\n{note}", loc="left", fontsize=9, color=pa.INK)
+        pr_ax.set_title(f"{name}: precision-recall", loc="left", fontsize=9, color=pa.INK)
+        roc_ax.legend(fontsize=6.5, frameon=False, loc="lower right")
+        pr_ax.legend(fontsize=6.5, frameon=False, loc="lower left")
+        for ax in (roc_ax, pr_ax):
+            pa._style(ax)
+            ax.xaxis.label.set_fontsize(9)
+            ax.yaxis.label.set_fontsize(9)
+    fig.text(0.01, -0.01, "95% bootstrap CIs in brackets; predictors include syndecan-1.", fontsize=7, color="#666666")
+    fig.tight_layout()
+    pa._save(fig, "figure_internal_temporal")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "summary":
         summary()
+    elif sys.argv[1] == "figure":
+        figure()
     else:
         run(sys.argv[2])
