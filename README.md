@@ -168,6 +168,8 @@ bash diagnostics/run_exploratory.sh python
 | `figures` | procedural difference, ROC/calibration/decision curves, importance, permutation null |
 
 `diagnostics/seed_check.py SEED` reruns the primary analysis with another seed.
+`diagnostics/temporal_validation.py` develops the models on the first 80% of patients (enrolment order)
+and predicts the last 20% once (`bash diagnostics/run_temporal.sh python`).
 `bash diagnostics/run_paper.sh python` runs all of these.
 
 The descriptive statistics and the Firth regression are not part of this repository.
