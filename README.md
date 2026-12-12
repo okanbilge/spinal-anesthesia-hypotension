@@ -44,6 +44,10 @@ Feature modes: 0 all predictors (**primary analysis**); 1 PCA; 2 SelectKBest,
 ANOVA F-test; 3 SelectKBest, mutual information. Modes 1–3 are secondary
 analyses, each run with k = 5, 10, 20 and 50, and all are reported.
 
+PCA is fitted on standardised predictors. The first run applied PCA before
+standardisation, so components were dominated by predictors on large scales;
+mode 1 was rerun after the fix with `bash diagnostics/run_pca.sh python`.
+
 ### Experiments
 
 | Experiment | Data | Predictors | Syndecan-1 | Feature modes | Purpose |

@@ -190,6 +190,8 @@ FIGURE_MODELS = {"ClinicalLR": ("Clinical logistic (5 predictors)", BLUE),
 LABELS = {"LogisticRegression": "Logistic regression", "RandomForest": "Random forest",
           "ExtraTrees": "Extra trees", "GradientBoosting": "Gradient boosting", "NeuralNetwork": "Neural network",
           "MeanEnsemble": "Mean of nine models", "FLAML": "FLAML (AutoML)", "ClinicalLR": "Clinical logistic"}
+REDUCTION_MODES = {2: ("SelectKBest, F-test", BLUE), 3: ("SelectKBest, mutual information", ORANGE),
+                   1: ("PCA (standardised)", AQUA)}
 
 
 def _style(ax):
@@ -287,6 +289,46 @@ def figures():
     _style(ax)
     ax.grid(axis="y", visible=False)
     _save(fig, "figure_importance")
+    plt.close(fig)
+
+    # Supplementary: feature selection and reduction against all predictors, per model.
+    table = pd.read_csv(os.path.join(hp.RESULTS_ROOT, "main", "summary.csv"))
+    table = table[table.syndecan == 1]
+    dims = sorted(table[table.feature_mode.isin(list(REDUCTION_MODES))].feat_dim.unique())
+    xpos = {d: i for i, d in enumerate(dims)}
+    x_all = len(dims)
+    models = [c["name"] for c in hp.HypotensionClassifier.MODELS_CONFIG.values()]
+    fig, axes = plt.subplots(3, 3, figsize=(8.4, 7.4), sharex=True, sharey=True)
+    offsets = np.linspace(-0.12, 0.12, len(REDUCTION_MODES))
+    for ax, model in zip(axes.flat, models):
+        t = table[table.model == model]
+        full = t[t.feature_mode == 0].iloc[0]
+        ax.axhline(full.auroc, color=GRAY, linewidth=1, linestyle="--")
+        ax.vlines(x_all, full.auroc_ci_low, full.auroc_ci_high, color=GRAY, linewidth=1.2)
+        ax.plot(x_all, full.auroc, "o", color=GRAY, markersize=5, markeredgecolor="white", markeredgewidth=0.8)
+        for offset, (mode, (label, color)) in zip(offsets, REDUCTION_MODES.items()):
+            m = t[t.feature_mode == mode].sort_values("feat_dim")
+            x = np.array([xpos[d] for d in m.feat_dim]) + offset
+            ax.vlines(x, m.auroc_ci_low, m.auroc_ci_high, color=color, linewidth=1, alpha=0.6)
+            ax.plot(x, m.auroc, "-o", color=color, linewidth=1.5, markersize=4, markeredgecolor="white",
+                    markeredgewidth=0.8, label=label)
+        ax.set_title(LABELS.get(model, model), loc="left", fontsize=9, color=INK)
+        _style(ax)
+        ax.grid(axis="x", visible=False)
+    for ax in axes[-1]:
+        ax.set_xticks(list(range(len(dims))) + [x_all], [str(int(d)) for d in dims] + ["All\n(114)"])
+        ax.set_xlabel("Number of predictors or components", fontsize=8, color=INK)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("AUROC (95% CI)", fontsize=8, color=INK)
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    handles.append(plt.Line2D([], [], color=GRAY, marker="o", linestyle="--", markeredgecolor="white"))
+    labels.append("All predictors, no reduction")
+    fig.legend(handles, labels, loc="lower center", ncol=len(labels), fontsize=7.5, frameon=False,
+               bbox_to_anchor=(0.5, -0.03))
+    fig.text(0.01, -0.07, "Pooled out-of-fold predictions, 370 patients, 5 outer folds; selection and reduction were "
+             "fitted inside each training fold. Predictors include syndecan-1.", fontsize=7, color="#666666")
+    fig.tight_layout()
+    _save(fig, "figure_feature_reduction")
     plt.close(fig)
 
     # Supplementary: permutation null distribution.

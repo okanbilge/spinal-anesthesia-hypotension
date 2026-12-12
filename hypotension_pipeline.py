@@ -42,6 +42,7 @@ from sklearn.metrics import (
     brier_score_loss,
 )
 from sklearn.impute import SimpleImputer
+from sklearn.pipeline import make_pipeline
 from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
 from catboost import CatBoostClassifier
@@ -404,7 +405,8 @@ class HypotensionClassifier:
             if feat_dim is None:
                 raise ValueError("feat_dim must be set for PCA.")
             n_components = min(feat_dim, X_train_imp.shape[1])
-            pca = PCA(n_components=n_components, random_state=self.random_state)
+            # Standardise first so that components are not dominated by predictors on large scales.
+            pca = make_pipeline(StandardScaler(), PCA(n_components=n_components, random_state=self.random_state))
             X_train_feat = pca.fit_transform(X_train_imp)
 
         elif feature_mode == 2:  # SelectKBest f_classif
