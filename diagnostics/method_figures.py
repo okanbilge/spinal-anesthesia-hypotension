@@ -3,7 +3,8 @@
   1 all predictors: eight models (penalized logistic left out), their mean, the mean of the best three
     and the clinical model, internal beside external validation
   2 the same entries at their best SelectKBest configuration (F-test or mutual information, k), internal
-  3 the same entries at their best PCA configuration (k), internal
+    beside external validation
+  3 the same entries at their best PCA configuration (k), internal beside external validation
   4 the best entry of each set beside the clinical model, internal above external validation
 
 "Best 3" is the mean of the three models with the highest pooled internal AUROC in that configuration;
@@ -145,23 +146,30 @@ def main():
         picked = {m: max((key for key in bi if key[0] == m and key[1] in modes), key=lambda key: bi[key]["AUROC"][0])
                   for m in entries if m != "ClinicalLR"}
         picked["ClinicalLR"] = ("ClinicalLR", 0, -1)
-        fig, axes = plt.subplots(2, 1, figsize=(8.0, 8.6))
-        for ax, metric in zip(axes, ("AUROC", "AUPRC")):
-            for x0, m in enumerate(entries):
-                key = picked[m]
-                est, values = bi[key][metric]
-                cloud(ax, x0, est, values, entry_color(m), 0.6)
-                if m != "ClinicalLR":
-                    tag = f"{short[key[1]]}\nk={int(key[2])}" if len(modes) > 1 else f"k={int(key[2])}"
-                    ax.text(x0, np.percentile(values, 97.5) + 0.008, tag, fontsize=6.5, color=pa.INK,
-                            ha="center", va="bottom")
-            finish(ax, metric, f"{title}: {metric}\nInternal validation, 370 patients, 210 with hypotension", labels)
-            ax.set_ylim(0.25, 0.95)
+        fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.8), sharey="row")
+        for row, metric in enumerate(("AUROC", "AUPRC")):
+            for col, (vname, b, n, events) in enumerate((("Internal validation", bi, 370, 210),
+                                                         ("External validation", bt, 74, 42))):
+                ax = axes[row, col]
+                for x0, m in enumerate(entries):
+                    key = picked[m]
+                    if key not in b:
+                        continue
+                    est, values = b[key][metric]
+                    cloud(ax, x0, est, values, entry_color(m), 0.6)
+                    if m != "ClinicalLR":
+                        tag = f"{short[key[1]]}\nk={int(key[2])}" if len(modes) > 1 else f"k={int(key[2])}"
+                        ax.text(x0, np.percentile(values, 97.5) + 0.008, tag, fontsize=6.5, color=pa.INK,
+                                ha="center", va="bottom")
+                finish(ax, metric, f"{title}, {vname.lower()}: {metric}\n{n} patients, {events} with hypotension",
+                       labels, col == 0)
+                ax.set_ylim(0.25, 0.98)
         what = ("F-test or MI (mutual information), SelectKBest" if len(modes) > 1
                 else "PCA on standardised predictors")
         note(fig, f"{what}; each entry is shown at the configuration with its highest pooled internal AUROC "
-                  "(label above the point), and the AUPRC row shows the same configuration. Clinical logistic is "
-                  "unchanged (5 columns). " + selection_note, y=-0.06)
+                  "(label above the point); the AUPRC row and the external column show the same configuration, "
+                  "with models built on the first 296 patients and scored once on the last 74 by enrolment. "
+                  "Clinical logistic is unchanged (5 columns). " + selection_note, y=-0.05)
         fig.tight_layout()
         pa._save(fig, name)
         plt.close(fig)
