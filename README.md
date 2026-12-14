@@ -174,6 +174,9 @@ bash diagnostics/run_exploratory.sh python
 `diagnostics/seed_check.py SEED` reruns the primary analysis with another seed.
 `diagnostics/temporal_validation.py` develops the models on the first 80% of patients (enrolment order)
 and predicts the last 20% once (`bash diagnostics/run_temporal.sh python`).
+`diagnostics/method_figures.py` draws bootstrap rainclouds of AUROC and AUPRC by method set (all predictors,
+feature selection, PCA) and the best entry of each set; the best entries are chosen on the same patients
+they are scored on and are exploratory.
 `bash diagnostics/run_paper.sh python` runs all of these.
 
 The descriptive statistics and the Firth regression are not part of this repository.
