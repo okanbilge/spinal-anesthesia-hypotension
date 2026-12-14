@@ -9,6 +9,7 @@ Specified before the validation set was scored:
 Usage: python diagnostics/temporal_validation.py run main|procedural
        python diagnostics/temporal_validation.py summary
        python diagnostics/temporal_validation.py figure    ROC and PR curves, internal beside temporal
+       python diagnostics/temporal_validation.py reduction MODE K MODEL_ID...   exploratory, configurations chosen on internal validation
        python diagnostics/temporal_validation.py raincloud bootstrap AUROC and AUPRC per model, internal beside temporal
 Results in results/temporal/.
 """
@@ -61,11 +62,19 @@ def run(experiment):
         clf.save_predictions({"proba": proba}, y.iloc[val].values, val, "ClinicalLR", 1, True, 0, None)
 
 
+def run_reduction(feature_mode, feat_dim, model_ids):
+    """Exploratory: score configurations chosen on internal validation (one feature mode and k) on the validation set."""
+    clf = classifier("main")
+    clf.FEATURE_DIMS = [feat_dim]
+    for model_id in model_ids:
+        clf.run_call(model_id, True, 1, feature_mode)
+
+
 def validation_predictions(experiment):
     """Validation-set predictions with rows renumbered 1..n, plus the mean of the nine models."""
     clf = classifier(experiment)
     long = clf.collect_predictions()
-    nine = long[long.model.isin([c["name"] for c in clf.MODELS_CONFIG.values()])]
+    nine = long[long.model.isin([c["name"] for c in clf.MODELS_CONFIG.values()]) & (long.feature_mode == 0)]
     if nine.model.nunique() == len(clf.MODELS_CONFIG):
         mean = nine.groupby(["row", "fold", "syndecan", "feature_mode", "feat_dim", "y_true"], as_index=False).y_pred.mean()
         long = pd.concat([long, mean.assign(model="MeanEnsemble")], ignore_index=True)
@@ -103,7 +112,7 @@ def figure():
     plt.rcParams["font.family"] = "Arial"
     internal = pa.primary(pd.read_csv(os.path.join(ROOT, "results", "main", "predictions.csv")))
     internal_summary = pa.primary(pd.read_csv(os.path.join(ROOT, "results", "main", "summary.csv"))).set_index("model")
-    temporal = validation_predictions("main")
+    temporal = pa.primary(validation_predictions("main"))
     temporal_summary = pd.read_csv(os.path.join(hp.RESULTS_ROOT, "temporal_summary.csv"))
     temporal_summary = temporal_summary[temporal_summary.experiment == "main"].set_index("model")
     columns = [("Internal validation", internal, internal_summary, "370 patients, pooled over 5 outer folds"),
@@ -152,7 +161,7 @@ def raincloud():
     plt.rcParams["font.family"] = "Arial"
     internal = pa.primary(pd.read_csv(os.path.join(ROOT, "results", "main", "predictions.csv")))
     internal = internal[internal.model != "FLAML"]
-    temporal = validation_predictions("main")
+    temporal = pa.primary(validation_predictions("main"))
     columns = [("Internal validation", internal), ("Temporal validation", temporal)]
     metrics = [("AUROC", hp.auroc), ("AUPRC", hp.auprc)]
 
@@ -215,5 +224,7 @@ if __name__ == "__main__":
         figure()
     elif sys.argv[1] == "raincloud":
         raincloud()
+    elif sys.argv[1] == "reduction":
+        run_reduction(int(sys.argv[2]), int(sys.argv[3]), [int(m) for m in sys.argv[4:]])
     else:
         run(sys.argv[2])
