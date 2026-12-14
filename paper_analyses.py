@@ -203,14 +203,13 @@ def _save(fig, name):
     print(f"Saved {os.path.join(OUT, name)}.png/.pdf")
 
 
-def _forest(ax, d, title):
-    d = d.sort_values("delta_auroc").reset_index(drop=True)
+def _forest(ax, d, metric, title):
     yy = np.arange(len(d))
-    ax.hlines(yy, d.delta_auroc_ci_low, d.delta_auroc_ci_high, color=INK, linewidth=1.2)
-    ax.plot(d.delta_auroc, yy, "o", color=BLUE, markersize=5, markeredgecolor="white", markeredgewidth=1)
+    ax.hlines(yy, d[f"delta_{metric}_ci_low"], d[f"delta_{metric}_ci_high"], color=INK, linewidth=1.2)
+    ax.plot(d[f"delta_{metric}"], yy, "o", color=BLUE, markersize=5, markeredgecolor="white", markeredgewidth=1)
     ax.axvline(0, color=GRAY, linewidth=1, linestyle="--")
     ax.set_yticks(yy, [LABELS.get(m, m) for m in d.model])
-    ax.set_xlabel("Difference in AUROC (95% CI)", fontsize=9, color=INK)
+    ax.set_xlabel(f"Difference in {metric.upper()} (95% CI)", fontsize=9, color=INK)
     ax.set_title(title, fontsize=9, color=INK, loc="left")
     _style(ax)
     ax.grid(axis="y", visible=False)
@@ -227,8 +226,12 @@ def figures():
 
     # What the nine procedural variables add, on the same patients and folds.
     comp = primary(pd.read_csv(os.path.join(hp.RESULTS_ROOT, "compare_procedural_vs_main.csv")))
-    fig, ax = plt.subplots(figsize=(4.6, 3.6))
-    _forest(ax, comp, "Procedural minus pre-spinal predictors")
+    comp = comp[comp.model.isin(hp.HypotensionClassifier.ESTIMATORS) | comp.model.isin(["NeuralNetwork", "MeanEnsemble"])]
+    comp = comp.sort_values("delta_auroc").reset_index(drop=True)
+    fig, axes = plt.subplots(1, 2, figsize=(8.4, 3.6), sharey=True)
+    _forest(axes[0], comp, "auprc", "Procedural minus pre-spinal predictors: AUPRC")
+    _forest(axes[1], comp, "auroc", "Procedural minus pre-spinal predictors: AUROC")
+    fig.tight_layout()
     _save(fig, "figure_procedural_delta")
     plt.close(fig)
 
