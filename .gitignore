@@ -10,6 +10,10 @@ data/*
 *.sav
 *.dta
 
+# Manuscript drafts
+Paper/
+paper/
+
 # Experiment outputs (contain per-patient predictions)
 results/
 experiments/

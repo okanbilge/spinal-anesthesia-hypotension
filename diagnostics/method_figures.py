@@ -1,11 +1,11 @@
 """Raincloud figures by method set, with AUROC and AUPRC from 2000 bootstrap resamples.
 
   1 all predictors: eight models (penalized logistic left out), their mean, the mean of the best three
-    and the clinical model, internal beside external validation
-  2 the same entries at their best SelectKBest configuration (F-test or mutual information, k), internal
-    beside external validation
-  3 the same entries at their best PCA configuration (k), internal beside external validation
-  4 the best entry of each set beside the clinical model, internal above external validation
+    and the clinical model
+  2 the same entries at their best SelectKBest configuration (F-test or mutual information, k)
+  3 the same entries at their best PCA configuration (k)
+  4 the best entry of each set beside the clinical model
+Each figure has AUPRC on the left and AUROC on the right, internal validation above and external below.
 
 "Best 3" is the mean of the three models with the highest pooled internal AUROC in that configuration;
 for external validation the three chosen on internal validation are used. The best entries are chosen on
@@ -29,6 +29,12 @@ import paper_analyses as pa  # noqa: E402
 MODELS = [c["name"] for c in hp.HypotensionClassifier.MODELS_CONFIG.values() if c["name"] != "LogisticRegression"]
 NAMES = {"ClinicalLR": "Clinical logistic", "Mean8": "Mean of 8 models", "Best3": "Mean of best 3"}
 FONT = 8
+# AUPRC on the left, AUROC on the right; internal validation above, external below.
+METRICS = ("AUPRC", "AUROC")
+
+
+def validations(internal, external):
+    return (("Internal validation", internal, 370, 210), ("External validation", external, 74, 42))
 
 
 def add_ensembles(long, best3=None):
@@ -83,14 +89,13 @@ def entry_color(model):
     return {"ClinicalLR": pa.BLUE, "Mean8": pa.AQUA, "Best3": pa.ORANGE}.get(model, pa.GRAY)
 
 
-def finish(ax, metric, title, labels, ylabel=True, rotate=True):
+def finish(ax, metric, title, labels, rotate=True):
     ax.set_title(title, loc="left", fontsize=9, color=pa.INK)
     if rotate:
         ax.set_xticks(range(len(labels)), labels, rotation=40, ha="right", rotation_mode="anchor", fontsize=FONT)
     else:
         ax.set_xticks(range(len(labels)), labels, fontsize=FONT)
-    if ylabel:
-        ax.set_ylabel(f"{metric} (point estimate, 95% bootstrap CI)", fontsize=FONT, color=pa.INK)
+    ax.set_ylabel(f"{metric} (point estimate, 95% bootstrap CI)", fontsize=FONT, color=pa.INK)
     ax.set_xlim(-0.5, len(labels) - 0.1)
     pa._style(ax)
     ax.grid(axis="x", visible=False)
@@ -123,15 +128,14 @@ def main():
                       "Predictors include syndecan-1; 2000 bootstrap resamples.")
 
     # 1: all predictors, internal beside external.
-    fig, axes = plt.subplots(2, 2, figsize=(10.0, 8.4), sharey="row")
-    for row, metric in enumerate(("AUROC", "AUPRC")):
-        for col, (name, b, n, events) in enumerate((("Internal validation", bi, 370, 210),
-                                                    ("External validation", bt, 74, 42))):
+    fig, axes = plt.subplots(2, 2, figsize=(10.0, 8.4), sharey=True)
+    for row, (name, b, n, events) in enumerate(validations(bi, bt)):
+        for col, metric in enumerate(METRICS):
             ax = axes[row, col]
             for x0, m in enumerate(entries):
                 est, values = b[(m, 0, -1)][metric]
                 cloud(ax, x0, est, values, entry_color(m), 0.6)
-            finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", labels, col == 0)
+            finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", labels)
             ax.set_ylim(0.25, 0.95)
     note(fig, f"All 114 predictors. Best 3 = {best3_main}, chosen on internal validation and used unchanged on "
               "the external set (last 74 patients by enrolment). " + selection_note)
@@ -146,10 +150,9 @@ def main():
         picked = {m: max((key for key in bi if key[0] == m and key[1] in modes), key=lambda key: bi[key]["AUROC"][0])
                   for m in entries if m != "ClinicalLR"}
         picked["ClinicalLR"] = ("ClinicalLR", 0, -1)
-        fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.8), sharey="row")
-        for row, metric in enumerate(("AUROC", "AUPRC")):
-            for col, (vname, b, n, events) in enumerate((("Internal validation", bi, 370, 210),
-                                                         ("External validation", bt, 74, 42))):
+        fig, axes = plt.subplots(2, 2, figsize=(12.0, 8.8), sharey=True)
+        for row, (vname, b, n, events) in enumerate(validations(bi, bt)):
+            for col, metric in enumerate(METRICS):
                 ax = axes[row, col]
                 for x0, m in enumerate(entries):
                     key = picked[m]
@@ -162,12 +165,12 @@ def main():
                         ax.text(x0, np.percentile(values, 97.5) + 0.008, tag, fontsize=6.5, color=pa.INK,
                                 ha="center", va="bottom")
                 finish(ax, metric, f"{title}, {vname.lower()}: {metric}\n{n} patients, {events} with hypotension",
-                       labels, col == 0)
+                       labels)
                 ax.set_ylim(0.25, 0.98)
         what = ("F-test or MI (mutual information), SelectKBest" if len(modes) > 1
                 else "PCA on standardised predictors")
         note(fig, f"{what}; each entry is shown at the configuration with its highest pooled internal AUROC "
-                  "(label above the point); the AUPRC row and the external column show the same configuration, "
+                  "(label above the point); the AUPRC panels and the external row show the same configuration, "
                   "with models built on the first 296 patients and scored once on the last 74 by enrolment. "
                   "Clinical logistic is unchanged (5 columns). " + selection_note, y=-0.05)
         fig.tight_layout()
@@ -186,9 +189,8 @@ def main():
         picks.append((f"Best: {set_name}\n{NAMES.get(model, pa.LABELS.get(model, model))}\n({detail})", best))
     fig, axes = plt.subplots(2, 2, figsize=(11.0, 8.6), sharey=True)
     colors = [pa.BLUE, pa.ORANGE, "#174f8f", pa.AQUA]
-    for row, (name, b, n, events) in enumerate((("Internal validation", bi, 370, 210),
-                                                ("External validation", bt, 74, 42))):
-        for col, metric in enumerate(("AUPRC", "AUROC")):
+    for row, (name, b, n, events) in enumerate(validations(bi, bt)):
+        for col, metric in enumerate(METRICS):
             ax = axes[row, col]
             for x0, ((_, key), color) in enumerate(zip(picks, colors)):
                 if key not in b:
@@ -197,7 +199,7 @@ def main():
                 cloud(ax, x0, est, values, color, 0.55)
                 ax.text(x0 - 0.08, est, f"{est:.3f}", fontsize=7, color=pa.INK, ha="right", va="center")
             finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", [p[0] for p in picks],
-                   col == 0, rotate=False)
+                   rotate=False)
             ax.set_ylim(0.3, 0.95)
     note(fig, "The best entry of each set is the one with the highest pooled internal AUROC among single models, "
               "Mean of 8 and Mean of best 3; internally it is chosen and scored on the same patients, so it is "

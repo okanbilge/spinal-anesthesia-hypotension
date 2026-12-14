@@ -11,7 +11,13 @@ We predict hypotension within 15 minutes of spinal anesthesia for elective
 cesarean delivery in 370 parturients (210 events, 56.8%; ClinicalTrials.gov
 [NCT06158542](https://clinicaltrials.gov/study/NCT06158542)). The predictors are
 114 variables known before spinal injection. Nine classifiers are compared,
-with and without serum syndecan-1.
+with and without serum syndecan-1. Reporting follows TRIPOD+AI.
+
+Two validations are reported:
+
+- **Internal:** nested cross-validation on all 370 patients.
+- **Temporal external:** models built on the first 296 patients by enrolment
+  date and scored once on the last 74 (TRIPOD type 2b, same centre).
 
 ## Method
 
@@ -26,7 +32,7 @@ with and without serum syndecan-1.
    inner early-stopping point) and applied once to the held-out fold.
 3. **No class weighting or resampling** (the event rate is 56.8%).
 4. **Metrics** on the pooled out-of-fold predictions of all 370 patients:
-   AUROC and AUPRC with bootstrap 95% CIs (2000 resamples of patients),
+   AUPRC and AUROC with bootstrap 95% CIs (2000 resamples of patients),
    Brier score with its 95% CI and no-information value, calibration slope
    and intercept, a calibration table by tenths of predicted risk, and a
    decision curve (net benefit). Fold mean ± SD of AUROC is secondary.
@@ -44,9 +50,7 @@ Feature modes: 0 all predictors (**primary analysis**); 1 PCA; 2 SelectKBest,
 ANOVA F-test; 3 SelectKBest, mutual information. Modes 1–3 are secondary
 analyses, each run with k = 5, 10, 20 and 50, and all are reported.
 
-PCA is fitted on standardised predictors. The first run applied PCA before
-standardisation, so components were dominated by predictors on large scales;
-mode 1 was rerun after the fix with `bash diagnostics/run_pca.sh python`.
+PCA is fitted on standardised predictors.
 
 ### Experiments
 
@@ -142,21 +146,10 @@ Outputs in `results/<experiment>/`:
 
 `compare` writes `results/compare_<B>_vs_<A>.csv`.
 
-### Exploratory analyses
+### Mean ensemble
 
-Run after the primary results were seen and reported as exploratory:
-
-- `diagnostics/tuning_ablation.py`: traces the AUROC of 0.69 reported by the first
-  pipeline, which tuned hyperparameters on the outer fold it reported.
-- `main_derived` and `procedural_derived`: the main and procedural experiments with
-  BMI, shock index, mean arterial and pulse pressure, comorbidity and medication counts
-  (and bupivacaine dose per height), without binary columns positive in fewer than five patients.
-- `diagnostics/extra_models.py`: FLAML AutoML (inner 5-fold CV, 200 iterations) and the
-  mean probability of the nine models, saved alongside the pipeline's predictions.
-
-```bash
-bash diagnostics/run_exploratory.sh python
-```
+`diagnostics/mean_ensemble.py EXPERIMENT` saves the mean probability of the nine
+models as `MeanEnsemble`. Nothing is fitted. Run it before `aggregate`.
 
 ### Manuscript analyses
 
@@ -169,15 +162,21 @@ bash diagnostics/run_exploratory.sh python
 | `permutation` | permutation test, 200 permuted outcomes, penalized logistic model |
 | `seeds` | pooled AUROC of the fast models over 20 fold seeds |
 | `sample_size` | minimum sample size by Riley et al. (BMJ 2020) |
-| `figures` | procedural difference, ROC/calibration/decision curves, importance, permutation null |
+| `figures` | procedural difference, calibration and decision curves, importance, permutation null |
 
-`diagnostics/seed_check.py SEED` reruns the primary analysis with another seed.
-`diagnostics/temporal_validation.py` develops the models on the first 80% of patients (enrolment order)
-and predicts the last 20% once (`bash diagnostics/run_temporal.sh python`).
-`diagnostics/method_figures.py` draws bootstrap rainclouds of AUROC and AUPRC by method set (all predictors,
-feature selection, PCA) and the best entry of each set; the best entries are chosen on the same patients
-they are scored on and are exploratory.
-`bash diagnostics/run_paper.sh python` runs all of these.
+Other scripts in `diagnostics/`:
+
+| Script | What it does |
+| --- | --- |
+| `seed_check.py SEED` | reruns the primary analysis with another seed |
+| `temporal_validation.py` | temporal external validation: first 296 patients develop, last 74 are scored once (`run_temporal.sh`) |
+| `method_figures.py` | bootstrap rainclouds by method set (all predictors, feature selection, PCA) and the best entry of each set |
+| `run_external_reduction.sh` | scores the best feature selection and PCA configurations on the external set |
+
+Every figure shows AUPRC on the left and AUROC on the right. The best feature
+selection and PCA configurations are chosen on internal validation of all 370
+patients, so their scores are exploratory. `bash diagnostics/run_paper.sh python`
+runs the manuscript analyses and draws every figure.
 
 The descriptive statistics and the Firth regression are not part of this repository.
 
