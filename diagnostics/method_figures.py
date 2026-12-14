@@ -4,7 +4,7 @@
     and the clinical model, internal beside temporal validation
   2 SelectKBest (F-test, mutual information), internal validation
   3 PCA on standardised predictors, internal validation
-  2b the best k of each reduction method per model, internal validation
+  2b the single best configuration of each reduction method, internal validation
   4 the best entry of each set beside the clinical model, internal validation
 
 "Best 3" is the mean of the three models with the highest pooled internal AUROC in that configuration;
@@ -161,31 +161,27 @@ def main():
         pa._save(fig, name)
         plt.close(fig)
 
-    # 2b: the best k of each reduction method per model, chosen by internal AUROC.
-    methods = {2: ("F-test", pa.BLUE), 3: ("mutual information", pa.ORANGE), 1: ("PCA", pa.AQUA)}
-    method_offsets = dict(zip(methods, (-0.25, 0.0, 0.25)))
-    best_k = {(m, mode): max(K_COLORS, key=lambda k: bi[(m, mode, k)]["AUROC"][0])
-              for m in model_entries for mode in methods}
-    fig, axes = plt.subplots(2, 1, figsize=(10.0, 8.6))
+    # 2b: the single best configuration of each reduction method, chosen by internal AUROC.
+    methods = {2: ("F-test", pa.BLUE), 3: ("Mutual information", pa.ORANGE), 1: ("PCA", pa.AQUA)}
+    winners = []
+    for mode, (title, color) in methods.items():
+        key = max((key for key in bi if key[1] == mode), key=lambda key: bi[key]["AUROC"][0])
+        winners.append((f"{title}\n{NAMES.get(key[0], pa.LABELS.get(key[0], key[0]))}\nk = {int(key[2])}", key, color))
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.4))
     for ax, metric in zip(axes, ("AUROC", "AUPRC")):
-        for x0, m in enumerate(model_entries):
-            ax.hlines(bi[(m, 0, -1)][metric][0], x0 - 0.42, x0 + 0.42, color=pa.GRAY, linewidth=1, linestyle="--")
-            for mode, (_, color) in methods.items():
-                k = best_k[(m, mode)]
-                est, values = bi[(m, mode, k)][metric]
-                cloud(ax, x0 + method_offsets[mode], est, values, color, 0.2)
-                ax.text(x0 + method_offsets[mode], np.percentile(values, 97.5) + 0.006, f"k={k}", fontsize=6,
-                        color=pa.INK, ha="center", va="bottom")
-        finish(ax, metric, f"{metric}: best k per method and model\nInternal validation, 370 patients", model_labels)
-        ax.set_ylim(0.35, 0.85)
-    handles = [plt.Line2D([], [], color=c, marker="o", linestyle="", markeredgecolor=pa.INK) for _, c in methods.values()]
-    handles.append(plt.Line2D([], [], color=pa.GRAY, linestyle="--"))
-    fig.legend(handles, [f"SelectKBest, {n}" if mode != 1 else "PCA (standardised)" for mode, (n, _) in methods.items()]
-               + ["All 114 predictors"], loc="lower center", ncol=len(handles), fontsize=FONT, frameon=False,
-               bbox_to_anchor=(0.5, -0.04))
-    note(fig, "The label above each point is k (predictors kept or components), chosen as the one with the highest "
-              "pooled internal AUROC; the AUPRC row shows the same configurations. Chosen and scored on the same "
-              "patients, so optimistic. " + selection_note, y=-0.085)
+        clinical = bi[("ClinicalLR", 0, -1)][metric][0]
+        ax.axhline(clinical, color=pa.GRAY, linewidth=1, linestyle="--", label=f"Clinical logistic, {clinical:.3f}")
+        ax.legend(loc="upper right", fontsize=7, frameon=False)
+        for x0, (_, key, color) in enumerate(winners):
+            est, values = bi[key][metric]
+            cloud(ax, x0, est, values, color, 0.55)
+            ax.text(x0 - 0.08, est, f"{est:.3f}", fontsize=7, color=pa.INK, ha="right", va="center")
+        finish(ax, metric, f"{metric}: best of each reduction method\nInternal validation, 370 patients",
+               [w[0] for w in winners], rotate=False)
+        ax.set_ylim(0.4, 0.85)
+    note(fig, "F-test and mutual information: SelectKBest; PCA on standardised predictors. Each method's best entry is the configuration (model or ensemble, k) with the highest pooled internal "
+              "AUROC; chosen and scored on the same patients, so optimistic. Penalized logistic regression is not "
+              "included. Predictors include syndecan-1; 2000 bootstrap resamples.", y=-0.03)
     fig.tight_layout()
     pa._save(fig, "figure_set2b_best_reduction")
     plt.close(fig)
