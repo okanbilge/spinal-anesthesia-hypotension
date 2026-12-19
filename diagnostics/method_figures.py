@@ -119,6 +119,13 @@ def main():
     temporal, _ = add_ensembles(temporal, best3=chosen)
     bi, bt = bootstrap(internal), bootstrap(temporal)
 
+    # One table with every estimate and CI shown in these figures.
+    rows = [dict(validation=v, model=m, feature_mode=mode, feat_dim=dim, metric=metric, estimate=est,
+                 ci_low=np.percentile(vals, 2.5), ci_high=np.percentile(vals, 97.5))
+            for v, b in (("internal", bi), ("external", bt)) for (m, mode, dim), d in b.items()
+            for metric, (est, vals) in d.items()]
+    pd.DataFrame(rows).to_csv(os.path.join(pa.OUT, "method_figures_estimates.csv"), index=False)
+
     order = sorted(MODELS, key=lambda m: -bi[(m, 0, -1)]["AUROC"][0])
     entries = ["ClinicalLR", "Mean8", "Best3"] + order
     labels = [NAMES.get(m, pa.LABELS.get(m, m)) for m in entries]
