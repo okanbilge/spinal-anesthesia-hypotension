@@ -16,8 +16,8 @@ with and without serum syndecan-1. Reporting follows TRIPOD+AI.
 Two validations are reported:
 
 - **Internal:** nested cross-validation on all 370 patients.
-- **Temporal external:** models built on the first 296 patients by enrolment
-  date and scored once on the last 74 (TRIPOD type 2b, same centre).
+- **Temporal (same centre):** models built on the first 296 patients by enrolment
+  date and scored once on the last 74 (TRIPOD type 2b).
 
 ## Method
 
@@ -158,6 +158,7 @@ models as `MeanEnsemble`. Nothing is fitted. Run it before `aggregate`.
 | Step | Output |
 | --- | --- |
 | `clinical` | five-predictor logistic model (`psh_var`, `psh_bilinmiyor`, age, baseline systolic pressure and heart rate) on the same outer folds; `ml_vs_clinical.csv` |
+| `clinical_coefficients` | coefficients of the five-predictor model fitted on the first 296 and on all 370 patients; `clinical_coefficients.csv` |
 | `importance` | permutation importance (held-out AUROC) of the fitted mode-0 models |
 | `permutation` | permutation test, 200 permuted outcomes, penalized logistic model |
 | `seeds` | pooled AUROC of the fast models over 20 fold seeds |
@@ -169,9 +170,9 @@ Other scripts in `diagnostics/`:
 | Script | What it does |
 | --- | --- |
 | `seed_check.py SEED` | reruns the primary analysis with another seed |
-| `temporal_validation.py` | temporal external validation: first 296 patients develop, last 74 are scored once (`run_temporal.sh`) |
+| `temporal_validation.py` | same-centre temporal validation: first 296 patients develop, last 74 are scored once (`run_temporal.sh`) |
 | `method_figures.py` | bootstrap rainclouds by method set (all predictors, feature selection, PCA) and the best entry of each set |
-| `run_external_reduction.sh` | scores the best feature selection and PCA configurations on the external set |
+| `run_external_reduction.sh` | scores the best feature selection and PCA configurations on the temporal validation set |
 
 Every figure shows AUPRC on the left and AUROC on the right. The best feature
 selection and PCA configurations are chosen on internal validation of all 370

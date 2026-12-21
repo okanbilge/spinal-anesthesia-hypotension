@@ -1100,6 +1100,12 @@ def _complete_configs(long, n_patients, report=False):
         yield key, g, g.y_true.values, g.y_pred.values
 
 
+def _calibration(y, lp):
+    """Calibration slope and intercept. The slope is undefined for constant predictions."""
+    slope = _logit_fit(np.column_stack([np.ones(len(y)), lp]), y.astype(float))[1] if np.ptp(lp) > 1e-8 else np.nan
+    return slope, _logit_fit(np.ones((len(y), 1)), y.astype(float), offset=lp)[0]
+
+
 def summarise(long, n_patients):
     """Pooled metrics with bootstrap 95% CIs and calibration, one row per configuration."""
     boot = bootstrap_indices(n_patients)
@@ -1110,6 +1116,10 @@ def summarise(long, n_patients):
         auc_low, auc_high = _ci([auroc(y[i], p[i]) for i in boot])
         ap_low, ap_high = _ci([auprc(y[i], p[i]) for i in boot])
         brier_low, brier_high = _ci([brier[i].mean() for i in boot])
+        slope, intercept = _calibration(y, lp)
+        cal = np.array([_calibration(y[i], lp[i]) for i in boot])
+        slope_low, slope_high = _ci(cal[:, 0])
+        int_low, int_high = _ci(cal[:, 1])
         fold_auc = [auroc(d.y_true.values, d.y_pred.values) for _, d in g.groupby("fold")]
         out.append(
             dict(
@@ -1129,12 +1139,12 @@ def summarise(long, n_patients):
                 brier_ci_low=brier_low,
                 brier_ci_high=brier_high,
                 brier_no_information=y.mean() * (1 - y.mean()),
-                # Undefined for constant predictions.
-                calibration_slope=(
-                    _logit_fit(np.column_stack([np.ones(len(y)), lp]), y.astype(float))[1]
-                    if np.ptp(lp) > 1e-8 else np.nan
-                ),
-                calibration_intercept=_logit_fit(np.ones((len(y), 1)), y.astype(float), offset=lp)[0],
+                calibration_slope=slope,
+                calibration_slope_ci_low=slope_low,
+                calibration_slope_ci_high=slope_high,
+                calibration_intercept=intercept,
+                calibration_intercept_ci_low=int_low,
+                calibration_intercept_ci_high=int_high,
             )
         )
     return pd.DataFrame(out)

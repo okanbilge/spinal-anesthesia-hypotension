@@ -45,3 +45,4 @@ slurm-*.out
 .DS_Store
 .idea/
 .vscode/
+*.docx

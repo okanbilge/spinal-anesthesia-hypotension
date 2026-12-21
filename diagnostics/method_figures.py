@@ -5,11 +5,11 @@
   2 the same entries at their best SelectKBest configuration (F-test or mutual information, k)
   3 the same entries at their best PCA configuration (k)
   4 the best entry of each set beside the clinical model
-Each figure has AUPRC on the left and AUROC on the right, internal validation above and external below.
+Each figure has AUPRC on the left and AUROC on the right, internal validation above and temporal validation below.
 
 "Best 3" is the mean of the three models with the highest pooled internal AUROC in that configuration;
-for external validation the three chosen on internal validation are used. The best entries are chosen on
-the same patients they are scored on internally, so those scores are optimistic and exploratory. External
+for temporal validation the three chosen on internal validation are used. The best entries are chosen on
+the same patients they are scored on internally, so those scores are optimistic and exploratory. Temporal
 validation is the last 20% of patients by enrolment (diagnostics/temporal_validation.py); the best feature
 selection and PCA configurations are scored there with `temporal_validation.py reduction`.
 
@@ -29,12 +29,12 @@ import paper_analyses as pa  # noqa: E402
 MODELS = [c["name"] for c in hp.HypotensionClassifier.MODELS_CONFIG.values() if c["name"] != "LogisticRegression"]
 NAMES = {"ClinicalLR": "Clinical logistic", "Mean8": "Mean of 8 models", "Best3": "Mean of best 3"}
 FONT = 8
-# AUPRC on the left, AUROC on the right; internal validation above, external below.
+# AUPRC on the left, AUROC on the right; internal validation above, temporal validation below.
 METRICS = ("AUPRC", "AUROC")
 
 
 def validations(internal, external):
-    return (("Internal validation", internal, 370, 210), ("External validation", external, 74, 42))
+    return (("Internal validation", internal, 370, 210), ("Temporal validation", external, 74, 42))
 
 
 def add_ensembles(long, best3=None):
@@ -122,7 +122,7 @@ def main():
     # One table with every estimate and CI shown in these figures.
     rows = [dict(validation=v, model=m, feature_mode=mode, feat_dim=dim, metric=metric, estimate=est,
                  ci_low=np.percentile(vals, 2.5), ci_high=np.percentile(vals, 97.5))
-            for v, b in (("internal", bi), ("external", bt)) for (m, mode, dim), d in b.items()
+            for v, b in (("internal", bi), ("temporal", bt)) for (m, mode, dim), d in b.items()
             for metric, (est, vals) in d.items()]
     pd.DataFrame(rows).to_csv(os.path.join(pa.OUT, "method_figures_estimates.csv"), index=False)
 
@@ -145,7 +145,7 @@ def main():
             finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", labels)
             ax.set_ylim(0.25, 0.95)
     note(fig, f"All 114 predictors. Best 3 = {best3_main}, chosen on internal validation and used unchanged on "
-              "the external set (last 74 patients by enrolment). " + selection_note)
+              "the temporal validation set (last 74 patients by enrolment). " + selection_note)
     fig.tight_layout()
     pa._save(fig, "figure_set1_all_predictors")
     plt.close(fig)
@@ -177,7 +177,7 @@ def main():
         what = ("F-test or MI (mutual information), SelectKBest" if len(modes) > 1
                 else "PCA on standardised predictors")
         note(fig, f"{what}; each entry is shown at the configuration with its highest pooled internal AUROC "
-                  "(label above the point); the AUPRC panels and the external row show the same configuration, "
+                  "(label above the point); the AUPRC panels and the temporal row show the same configuration, "
                   "with models built on the first 296 patients and scored once on the last 74 by enrolment. "
                   "Clinical logistic is unchanged (5 columns). " + selection_note, y=-0.05)
         fig.tight_layout()
@@ -211,7 +211,7 @@ def main():
     note(fig, "The best entry of each set is the one with the highest pooled internal AUROC among single models, "
               "Mean of 8 and Mean of best 3; internally it is chosen and scored on the same patients, so it is "
               "optimistic. The same configurations, with models built on the first 296 patients, are scored once on "
-              "the external set (last 74 patients by enrolment). Predictors include syndecan-1; 2000 bootstrap "
+              "the temporal validation set (last 74 patients by enrolment). Predictors include syndecan-1; 2000 bootstrap "
               "resamples.", y=-0.03)
     fig.tight_layout()
     pa._save(fig, "figure_set4_best_of_each")

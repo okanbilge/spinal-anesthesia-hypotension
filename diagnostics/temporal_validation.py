@@ -1,4 +1,4 @@
-"""Temporal external validation. Rows are in order of enrolment. The first 80% (296 patients) develop
+"""Same-center temporal validation. Rows are in order of enrolment. The first 80% (296 patients) develop
 the models with the pipeline's tuning (inner 5-fold CV, seed 42). The last 20% (74 patients) are predicted once.
 
 Fixed before the validation set was scored:
@@ -8,7 +8,7 @@ Fixed before the validation set was scored:
 
 Usage: python diagnostics/temporal_validation.py run main|procedural
        python diagnostics/temporal_validation.py summary
-       python diagnostics/temporal_validation.py figure     precision-recall and ROC curves, internal and external
+       python diagnostics/temporal_validation.py figure     precision-recall and ROC curves, internal and temporal
        python diagnostics/temporal_validation.py reduction MODE K MODEL_ID...   exploratory, see run_external_reduction.sh
 Results in results/temporal/.
 """
@@ -101,7 +101,7 @@ def summary():
 
 
 def figure():
-    """Precision-recall (left) and ROC (right) curves: internal validation above, external below."""
+    """Precision-recall (left) and ROC (right) curves: internal validation above, temporal validation below."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -115,7 +115,7 @@ def figure():
     external_summary = pd.read_csv(os.path.join(hp.RESULTS_ROOT, "temporal_summary.csv"))
     external_summary = external_summary[external_summary.experiment == "main"].set_index("model")
     rows = [("Internal validation", internal, internal_summary, "370 patients, pooled over 5 outer folds"),
-            ("External validation", external, external_summary, "last 74 patients, models built on the first 296")]
+            ("Temporal validation", external, external_summary, "last 74 patients, models built on the first 296")]
 
     fig, axes = plt.subplots(2, 2, figsize=(7.6, 7.0))
     for row, (name, preds, summ, note) in enumerate(rows):

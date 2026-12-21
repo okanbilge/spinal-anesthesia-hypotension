@@ -1,6 +1,7 @@
 """Analyses and figures for the manuscript, built on the pipeline's results.
 
   python paper_analyses.py clinical      five-predictor logistic model on the outer folds, compared with the ML models
+  python paper_analyses.py clinical_coefficients   the clinical model's intercept and coefficients
   python paper_analyses.py importance    permutation importance of the fitted mode-0 models
   python paper_analyses.py permutation   permutation test with a fast penalized logistic model
   python paper_analyses.py seeds         pooled AUROC of the fast models over 20 fold seeds
@@ -63,6 +64,20 @@ def clinical():
                             ["syndecan", "feature_mode", "feat_dim"], n, "clinical", model)
         rows.append(d.rename(columns={f"auroc_{model}": "auroc_model", f"auprc_{model}": "auprc_model"}).assign(model=model))
     save_csv(pd.concat(rows, ignore_index=True), "ml_vs_clinical.csv")
+
+
+def clinical_coefficients():
+    """Clinical model on the original scale: fitted on all 370 patients and on the first 296 (temporal split)."""
+    clf = hp.HypotensionClassifier("main")
+    X, y = clf.read_data(clf.data_file)
+    X = X[CLINICAL_PREDICTORS]
+    rows = []
+    for name, n in (("all_370", len(y)), ("development_296", int(round(len(y) * 0.8)))):
+        imputer = hp.SimpleImputer(strategy="median").fit(X.iloc[:n])
+        model = LogisticRegression(penalty=None, max_iter=5000).fit(imputer.transform(X.iloc[:n]), y.iloc[:n])
+        for term, coef in zip(["intercept"] + CLINICAL_PREDICTORS, [model.intercept_[0], *model.coef_[0]]):
+            rows.append({"fit": name, "term": term, "coefficient": coef, "odds_ratio": np.exp(coef)})
+    save_csv(pd.DataFrame(rows), "clinical_coefficients.csv")
 
 
 def importance():
@@ -293,7 +308,7 @@ def figures():
 
 
 if __name__ == "__main__":
-    steps = {"clinical": clinical, "importance": importance, "permutation": permutation, "seeds": seeds,
-             "sample_size": sample_size, "figures": figures}
+    steps = {"clinical": clinical, "clinical_coefficients": clinical_coefficients, "importance": importance,
+             "permutation": permutation, "seeds": seeds, "sample_size": sample_size, "figures": figures}
     for name in (list(steps) if sys.argv[1] == "all" else [sys.argv[1]]):
         steps[name]()
