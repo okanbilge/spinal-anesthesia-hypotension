@@ -66,21 +66,21 @@ N_BOOTSTRAP = 2000
 EXPERIMENTS = {
     # Primary analysis: predictors known before spinal injection.
     "main": {
-        "data": "data/okan_dataset_ana_v2.xlsx",
+        "data": "data/okan_dataset_ana_v6.xlsx",
         "syndecan": (1, 0),
         "feature_modes": (0, 1, 2, 3),
         "permute_outcome": False,
     },
     # Sensitivity analysis: adds 9 variables set during the procedure.
     "procedural": {
-        "data": "data/okan_dataset_islemsel_v2.xlsx",
+        "data": "data/okan_dataset_islemsel_v6.xlsx",
         "syndecan": (1,),
         "feature_modes": (0,),
         "permute_outcome": False,
     },
     # Negative control: main data with a permuted outcome.
     "negative_control": {
-        "data": "data/okan_dataset_ana_v2.xlsx",
+        "data": "data/okan_dataset_ana_v6.xlsx",
         "syndecan": (1,),
         "feature_modes": (0,),
         "permute_outcome": True,

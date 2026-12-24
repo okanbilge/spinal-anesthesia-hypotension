@@ -8,8 +8,8 @@ Place the two study spreadsheets here:
 
 | File | Rows | Columns |
 | --- | --- | --- |
-| `okan_dataset_ana_v2.xlsx` | 370 | `hypotension` + 114 predictors known before spinal injection |
-| `okan_dataset_islemsel_v2.xlsx` | 370 | the same + 9 variables set during the spinal procedure |
+| `okan_dataset_ana_v6.xlsx` | 370 | `hypotension` + 114 predictors known before spinal injection |
+| `okan_dataset_islemsel_v6.xlsx` | 370 | the same + 9 variables set during the spinal procedure |
 
 Both files have the same rows, in the same order, and the same outcome. The
 pipeline records each file's SHA-256 checksum in `run_manifest.json`.
