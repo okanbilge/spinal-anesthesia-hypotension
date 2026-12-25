@@ -1,17 +1,15 @@
 """Raincloud figures by method set, with AUROC and AUPRC from 2000 bootstrap resamples.
 
-  1 all predictors: eight models (penalized logistic left out), their mean, the mean of the best three
-    and the clinical model
+  1 all predictors: the nine models, their mean, the mean of the best three and the clinical model
   2 the same entries at their best SelectKBest configuration (F-test or mutual information, k)
   3 the same entries at their best PCA configuration (k)
-  4 the best entry of each set beside the clinical model
 Each figure has AUPRC on the left and AUROC on the right, internal validation above and temporal validation below.
 
-"Best 3" is the mean of the three models with the highest pooled internal AUROC in that configuration;
-for temporal validation the three chosen on internal validation are used. The best entries are chosen on
-the same patients they are scored on internally, so those scores are optimistic and exploratory. Temporal
-validation is the last 20% of patients by enrolment (diagnostics/temporal_validation.py); the best feature
-selection and PCA configurations are scored there with `temporal_validation.py reduction`.
+The mean of nine is the primary ensemble (MeanEnsemble). "Best 3" is the mean of the three models with the
+highest pooled internal AUROC in that configuration; the same three are used for temporal validation. In figures 2 and 3 each entry's configuration is
+chosen on the same patients it is scored on internally, so those internal scores are optimistic and
+exploratory. Temporal validation is the last 20% of patients by enrolment (diagnostics/temporal_validation.py);
+the chosen configurations are scored there with `temporal_validation.py reduction`.
 
 Usage: python diagnostics/method_figures.py
 """
@@ -26,8 +24,8 @@ import temporal_validation as tv  # sets up paths; its RESULTS_ROOT is results/t
 hp = tv.hp
 import paper_analyses as pa  # noqa: E402
 
-MODELS = [c["name"] for c in hp.HypotensionClassifier.MODELS_CONFIG.values() if c["name"] != "LogisticRegression"]
-NAMES = {"ClinicalLR": "Clinical logistic", "Mean8": "Mean of 8 models", "Best3": "Mean of best 3"}
+MODELS = [c["name"] for c in hp.HypotensionClassifier.MODELS_CONFIG.values()]
+NAMES = {"ClinicalLR": "Clinical logistic", "MeanEnsemble": "Mean of 9 models", "Best3": "Mean of best 3"}
 FONT = 8
 # AUPRC on the left, AUROC on the right; internal validation above, temporal validation below.
 METRICS = ("AUPRC", "AUROC")
@@ -38,23 +36,23 @@ def validations(internal, external):
 
 
 def add_ensembles(long, best3=None):
-    """Mean of the eight models and of the best three, per configuration."""
-    out, chosen = [long], {}
+    """Mean of the nine models and of the best three, per configuration. Without best3 the three are
+    chosen here by pooled AUROC; with it, the given three are used."""
+    out, chosen = [long[long.model != "MeanEnsemble"]], {}
     keys = ["row", "fold", "syndecan", "feature_mode", "feat_dim", "y_true"]
     for (mode, dim), g in long[long.model.isin(MODELS)].groupby(["feature_mode", "feat_dim"]):
         if g.model.nunique() == len(MODELS):
-            out.append(g.groupby(keys, as_index=False).y_pred.mean().assign(model="Mean8"))
-        if best3 is not None:
-            if (mode, dim) not in best3 or not set(best3[(mode, dim)]) <= set(g.model):
-                continue
-        elif g.model.nunique() != len(MODELS):
-            continue
+            out.append(g.groupby(keys, as_index=False).y_pred.mean().assign(model="MeanEnsemble"))
         if best3 is None:
+            if g.model.nunique() != len(MODELS):
+                continue
             score = {m: hp.auroc(d.sort_values("row").y_true.values, d.sort_values("row").y_pred.values)
                      for m, d in g.groupby("model")}
             top = sorted(score, key=score.get, reverse=True)[:3]
         else:
-            top = best3[(mode, dim)]
+            top = best3.get((mode, dim))
+            if top is None or not set(top) <= set(g.model):
+                continue
         chosen[(mode, dim)] = top
         out.append(g[g.model.isin(top)].groupby(keys, as_index=False).y_pred.mean().assign(model="Best3"))
     return pd.concat(out, ignore_index=True), chosen
@@ -86,7 +84,7 @@ def cloud(ax, x0, estimate, values, color, width):
 
 
 def entry_color(model):
-    return {"ClinicalLR": pa.BLUE, "Mean8": pa.AQUA, "Best3": pa.ORANGE}.get(model, pa.GRAY)
+    return {"ClinicalLR": pa.BLUE, "MeanEnsemble": pa.AQUA, "Best3": pa.ORANGE}.get(model, pa.GRAY)
 
 
 def finish(ax, metric, title, labels, rotate=True):
@@ -112,11 +110,13 @@ def main():
     plt.rcParams["font.family"] = "Arial"
 
     internal = pd.read_csv(os.path.join(tv.ROOT, "results", "main", "predictions.csv"))
-    internal = internal[(internal.syndecan == 1) & internal.model.isin(MODELS + ["ClinicalLR"])]
+    internal = internal[(internal.syndecan == 1) & internal.model.isin(MODELS + ["ClinicalLR", "MeanEnsemble"])]
+    saved = internal[internal.model == "MeanEnsemble"].sort_values(["feature_mode", "feat_dim", "row"]).y_pred.values
     internal, chosen = add_ensembles(internal)
+    mine = internal[internal.model == "MeanEnsemble"].sort_values(["feature_mode", "feat_dim", "row"]).y_pred.values
+    assert np.allclose(saved, mine), "mean of nine differs from the saved MeanEnsemble"
     temporal = tv.validation_predictions("main")
-    temporal = temporal[temporal.model.isin(MODELS + ["ClinicalLR"])]
-    temporal, _ = add_ensembles(temporal, best3=chosen)
+    temporal, _ = add_ensembles(temporal[temporal.model.isin(MODELS + ["ClinicalLR"])], best3=chosen)
     bi, bt = bootstrap(internal), bootstrap(temporal)
 
     # One table with every estimate and CI shown in these figures.
@@ -127,12 +127,12 @@ def main():
     pd.DataFrame(rows).to_csv(os.path.join(pa.OUT, "method_figures_estimates.csv"), index=False)
 
     order = sorted(MODELS, key=lambda m: -bi[(m, 0, -1)]["AUROC"][0])
-    entries = ["ClinicalLR", "Mean8", "Best3"] + order
+    entries = ["ClinicalLR", "MeanEnsemble", "Best3"] + order
     labels = [NAMES.get(m, pa.LABELS.get(m, m)) for m in entries]
+    common_note = ("Mean of best 3: the three models with the highest pooled internal AUROC in that configuration, "
+                   "chosen on the same patients (so the internal score is optimistic) and used unchanged for "
+                   "temporal validation. Predictors include syndecan-1; 2000 bootstrap resamples.")
     best3_main = ", ".join(pa.LABELS.get(m, m) for m in chosen[(0, -1)])
-    selection_note = ("Mean of best 3: the three models with the highest pooled internal AUROC in that configuration; "
-                      "chosen on the same patients, so optimistic. Penalized logistic regression is not shown. "
-                      "Predictors include syndecan-1; 2000 bootstrap resamples.")
 
     # 1: all predictors, internal beside external.
     fig, axes = plt.subplots(2, 2, figsize=(10.0, 8.4), sharey=True)
@@ -144,14 +144,20 @@ def main():
                 cloud(ax, x0, est, values, entry_color(m), 0.6)
             finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", labels)
             ax.set_ylim(0.25, 0.95)
-    note(fig, f"All 114 predictors. Best 3 = {best3_main}, chosen on internal validation and used unchanged on "
-              "the temporal validation set (last 74 patients by enrolment). " + selection_note)
+    note(fig, f"All 114 predictors; best 3 = {best3_main}. Temporal validation: models built on the first 296 patients, scored once on the "
+              "last 74 by enrolment. Temporal SVM: the Platt-scaled probabilities are in reverse order to the SVM "
+              "decision function (AUROC 0.560 on the decision function), a known behaviour of probability "
+              "calibration when the signal is weak; the reported probabilities are kept. " + common_note, y=-0.05)
     fig.tight_layout()
     pa._save(fig, "figure_set1_all_predictors")
     plt.close(fig)
 
     # 2 and 3: the same entries as figure 1, each at its best feature selection or PCA configuration.
     short = {1: "PCA", 2: "F-test", 3: "MI"}
+    mi_note = {"figure_set2_feature_selection":
+               "Mutual information was estimated with all predictors treated as continuous; on the first 296 patients "
+               "it ranked weight and rare binary variables (constant in the last 74) highest and left out previous "
+               "hypotension, the strongest single predictor, which explains the low temporal scores at MI k = 10. "}
     for name, modes, title in (("figure_set2_feature_selection", (2, 3), "Best feature selection"),
                                ("figure_set3_pca", (1,), "Best PCA")):
         picked = {m: max((key for key in bi if key[0] == m and key[1] in modes), key=lambda key: bi[key]["AUROC"][0])
@@ -179,48 +185,14 @@ def main():
         note(fig, f"{what}; each entry is shown at the configuration with its highest pooled internal AUROC "
                   "(label above the point); the AUPRC panels and the temporal row show the same configuration, "
                   "with models built on the first 296 patients and scored once on the last 74 by enrolment. "
-                  "Clinical logistic is unchanged (5 columns). " + selection_note, y=-0.05)
+                  "Clinical logistic is unchanged (5 columns). " + mi_note.get(name, "") + common_note, y=-0.05)
         fig.tight_layout()
         pa._save(fig, name)
         plt.close(fig)
 
-    # 4: the best entry of each set by internal AUROC, beside the clinical model.
-    sets = {"All predictors": [0], "Feature selection": [2, 3], "PCA": [1]}
-    mode_names = {0: "all predictors", 1: "PCA", 2: "F-test", 3: "mutual information"}
-    picks = [("Clinical logistic\n(reference)", ("ClinicalLR", 0, -1))]
-    for set_name, modes in sets.items():
-        candidates = [key for key in bi if key[1] in modes and key[0] != "ClinicalLR"]
-        best = max(candidates, key=lambda key: bi[key]["AUROC"][0])
-        model, mode, dim = best
-        detail = mode_names[mode] + ("" if dim == -1 else f", k = {int(dim)}")
-        picks.append((f"Best: {set_name}\n{NAMES.get(model, pa.LABELS.get(model, model))}\n({detail})", best))
-    fig, axes = plt.subplots(2, 2, figsize=(11.0, 8.6), sharey=True)
-    colors = [pa.BLUE, pa.ORANGE, "#174f8f", pa.AQUA]
-    for row, (name, b, n, events) in enumerate(validations(bi, bt)):
-        for col, metric in enumerate(METRICS):
-            ax = axes[row, col]
-            for x0, ((_, key), color) in enumerate(zip(picks, colors)):
-                if key not in b:
-                    continue
-                est, values = b[key][metric]
-                cloud(ax, x0, est, values, color, 0.55)
-                ax.text(x0 - 0.08, est, f"{est:.3f}", fontsize=7, color=pa.INK, ha="right", va="center")
-            finish(ax, metric, f"{name}: {metric}\n{n} patients, {events} with hypotension", [p[0] for p in picks],
-                   rotate=False)
-            ax.set_ylim(0.3, 0.95)
-    note(fig, "The best entry of each set is the one with the highest pooled internal AUROC among single models, "
-              "Mean of 8 and Mean of best 3; internally it is chosen and scored on the same patients, so it is "
-              "optimistic. The same configurations, with models built on the first 296 patients, are scored once on "
-              "the temporal validation set (last 74 patients by enrolment). Predictors include syndecan-1; 2000 bootstrap "
-              "resamples.", y=-0.03)
-    fig.tight_layout()
-    pa._save(fig, "figure_set4_best_of_each")
-    plt.close(fig)
 
     for (mode, dim), top in sorted(chosen.items()):
         print(f"best 3, mode {mode}, k {dim}: {top}")
-    for label, key in picks:
-        print(label.replace("\n", " "), {m: round(bi[key][m][0], 3) for m in ("AUROC", "AUPRC")})
 
 
 if __name__ == "__main__":
