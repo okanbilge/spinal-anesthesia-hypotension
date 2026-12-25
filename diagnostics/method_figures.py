@@ -34,7 +34,7 @@ METRICS = ("AUPRC", "AUROC")
 
 
 def validations(internal, external):
-    return (("Internal validation", internal, 370, 210), ("Temporal validation", external, 74, 42))
+    return (("Internal validation", internal, 370, 217), ("Temporal validation", external, 74, 42))
 
 
 def add_ensembles(long, best3=None):
